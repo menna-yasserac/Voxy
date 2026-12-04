@@ -8,6 +8,7 @@ Voice feedback is integrated directly inside audio_service_AI and hooked here.
 import math
 import os
 import random
+import re
 import threading
 import time
 import traceback
@@ -24,13 +25,17 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 import audio_service_AI
-<<<<<<< Updated upstream
-=======
 from wake_word_service import WakeWordService
->>>>>>> Stashed changes
 from audio_service_AI import listen_and_transcribe
 from command_understanding import CommandUnderstanding
 from execution import LinuxExecutor
+
+# Backward-compatible fallback: older Voxy setups kept voice feedback in
+# a separate voice_feedback.py module.
+try:
+    import voice_feedback
+except Exception:
+    voice_feedback = None
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -41,6 +46,7 @@ except Exception:
     sd = None
 
 LIVE_MIC_LEVEL = True
+FOLLOWUP_WINDOW_SECONDS = 7.0
 
 CHIPS = ["Open Firefox", "Create a folder", "What time is it?"]
 
@@ -216,15 +222,18 @@ class Stage(tk.Canvas):
         self._text = None
         cx, bg = self.cx, P["bg"]
 
+        # soft pink glow behind the logo
         self.glow = [self.create_oval(0, 0, 1, 1, fill=bg, outline="")
                      for _ in range(7)]
 
+        # 16 bars behind the V
         self.bars = [
             self.create_line(0, 0, 0, 0, width=6, capstyle="round",
                              fill=blend(grad(i / 15), bg, 0.5))
             for i in range(16)
         ]
 
+        # the V (gradient, round caps)
         for leg in ((68, 20, 100, 100), (100, 100, 132, 20)):
             for s in range(12):
                 a, b = s / 12, (s + 1) / 12
@@ -238,6 +247,7 @@ class Stage(tk.Canvas):
                     width=16, capstyle="round", fill=grad(t), tags="vlogo"
                 )
 
+        # VOXY title with gradient letters
         title_font = tkfont.Font(family=family, size=26, weight="bold")
         letters, gap = "VOXY", 7
         widths = [title_font.measure(c) for c in letters]
@@ -247,6 +257,7 @@ class Stage(tk.Canvas):
                              fill=grad(i / 3 * 0.55))
             x += widths[i] + gap
 
+        # status pill
         self.pill_font = tkfont.Font(family=family, size=13)
         self.pill = self.create_polygon(0, 0, 0, 0, 0, 0, smooth=True,
                                         fill=P["card"], outline=P["line"])
@@ -254,6 +265,7 @@ class Stage(tk.Canvas):
         self.pill_text = self.create_text(0, 206, anchor="w", text="",
                                           fill=P["text"], font=self.pill_font)
 
+        # mic button + rings
         my = self.MIC_Y
         self.rings = [
             self.create_oval(0, 0, 1, 1, outline=ORANGE, width=2, state="hidden")
@@ -302,6 +314,7 @@ class Stage(tk.Canvas):
         pulse = 0.5 - 0.5 * math.cos(2 * math.pi * t / 4)
         dy = -6 * math.sin(2 * math.pi * t / 4)
 
+        # glow
         for j, oval in enumerate(self.glow):
             r = (150 - j * 17) * (1 + 0.10 * pulse)
             a = ((j + 1) / 7) * (0.75 + 0.25 * pulse)
@@ -309,6 +322,7 @@ class Stage(tk.Canvas):
             self.coords(oval, cx - r, cy - r * 0.6, cx + r, cy + r * 0.6)
             self.itemconfig(oval, fill=blend(P["glow"], P["bg"], a))
 
+        # bars
         for i, h in enumerate(BAR_HEIGHTS):
             if state == "listening":
                 e = abs(math.sin(t * 6.0 + i * 0.85))
@@ -323,9 +337,11 @@ class Stage(tk.Canvas):
             c = self.oy + 60 + dy
             self.coords(self.bars[i], x, c - half + 3, x, c + half - 3)
 
+        # float the V together with the bars
         self.move("vlogo", 0, dy - self._dy)
         self._dy = dy
 
+        # status dot
         if state == "listening":
             a = 0.3 + 0.7 * (0.5 + 0.5 * math.cos(2 * math.pi * t / 1.2))
             dot = blend(ORANGE, P["card"], a)
@@ -335,6 +351,7 @@ class Stage(tk.Canvas):
             dot = P["muted"]
         self.itemconfig(self.dot, fill=dot)
 
+        # expanding rings while listening
         for k, ring in enumerate(self.rings):
             if state == "listening":
                 p = ((t / 2.4) + k * 0.5) % 1.0
@@ -420,15 +437,27 @@ class VoxyApp(tk.Tk):
         self.current_page = "Home"
 
         self.sound_feedback = True
+        self.has_greeted = False
         self.confirm_before_action = True
 
         self._audio_busy = False
         self.continuous_listening = True
-<<<<<<< Updated upstream
-=======
-        self._capture_mode = "wake"  # "wake" or "followup"
+        self._capture_mode = "wake"  # "wake" | "command" | "followup"
         self._closing = False
->>>>>>> Stashed changes
+
+        # Follow-up conversational context (7s window after previous command)
+        self._last_context_command = ""
+        self._last_context_json = None
+        self._last_context_result = ""
+        self._last_context_expires_at = 0.0
+        self._is_followup_turn = False
+
+        # Voice dictation state
+        self.dictation_mode = False
+        self.dictation_paused = False
+        self.dictation_file_name = None
+        self.dictation_buffer = ""
+        self._ignore_next_audio_result = False
 
         # voice feedback bookkeeping (integrated in audio_service_AI)
         self._voice_last_command = ""
@@ -455,21 +484,20 @@ class VoxyApp(tk.Tk):
 
         # visual state: "idle" | "listening" | "processing"
         self.ui_state = "idle"
-        self.notice = None
+        self.notice = None  # result / error / clarification card shown under the stage
 
         self.stage = None
         self.side_card = None
         self.bottom = None
         self.mic_level = MicLevel()
-<<<<<<< Updated upstream
-=======
         self.wake_word = WakeWordService(self._on_wake_word)
->>>>>>> Stashed changes
         self.level = 0.0
         self._t0 = time.time()
 
         try:
             assets = Path(__file__).resolve().parent / "system integration" / "assets"
+            if not (assets / "voxy_icon.png").exists():
+                assets = Path(__file__).resolve().parent / "assets"
             self._app_icon = tk.PhotoImage(file=str(assets / "voxy_icon.png"))
             self.iconphoto(True, self._app_icon)
         except tk.TclError:
@@ -480,10 +508,7 @@ class VoxyApp(tk.Tk):
         self._build_shell()
         self.show_page("Home")
         self.after(33, self._tick)
-<<<<<<< Updated upstream
-=======
         self.after(1000, self.wake_word.start)
->>>>>>> Stashed changes
 
     # -------------------------------------
     # helpers
@@ -496,19 +521,82 @@ class VoxyApp(tk.Tk):
     def f(self, size, weight="normal"):
         return (self.family, size, weight)
 
+    def _clear_followup_context(self):
+        self._last_context_command = ""
+        self._last_context_json = None
+        self._last_context_result = ""
+        self._last_context_expires_at = 0.0
+        self._is_followup_turn = False
+
+    def _build_contextual_command(self, command):
+        """Attach previous command context if user speaks within the 7s follow-up window."""
+        if (
+            not self._is_followup_turn
+            or not self._last_context_command
+            or time.monotonic() > self._last_context_expires_at
+        ):
+            return command
+
+        # Don't wrap simple confirmation/selection replies when pending selection exists
+        if getattr(self.execution, "last_search_candidates", None) or getattr(
+            self.execution, "pending_operation", None
+        ):
+            return command
+
+        ctx_parts = [f"Previous command: {self._last_context_command}"]
+        if isinstance(self._last_context_json, dict):
+            prev_platform = self._last_context_json.get("platform")
+            prev_app = self._last_context_json.get("application")
+            prev_target = self._last_context_json.get("target")
+            if not prev_platform and self._last_context_json.get("actions"):
+                first_act = self._last_context_json["actions"][0]
+                if isinstance(first_act, dict):
+                    prev_platform = first_act.get("platform")
+                    prev_app = prev_app or first_act.get("application")
+                    prev_target = prev_target or first_act.get("target")
+            if prev_platform:
+                ctx_parts.append(f"Active platform: {prev_platform}")
+            if prev_app:
+                ctx_parts.append(f"Active app: {prev_app}")
+            if prev_target:
+                ctx_parts.append(f"Active target: {prev_target}")
+        if self._last_context_result:
+            ctx_parts.append(f"Previous result: {self._last_context_result}")
+
+        context_header = " | ".join(ctx_parts)
+        return (
+            f"[Follow-up context ({context_header}) — "
+            f"if the new request is a continuation like searching, selecting, or acting inside the previously opened app/platform/site, apply it there]\n"
+            f"New command: {command}"
+        )
+
     # -------------------------------------
     # voice feedback helpers (via audio_service_AI)
     # -------------------------------------
 
     def _vf(self, name, *args, **kwargs):
-        """Call audio_service_AI.<name>; can never raise into the GUI."""
+        """Use integrated audio feedback, with the legacy module as fallback."""
         fn = getattr(audio_service_AI, name, None)
+        if fn is None and voice_feedback is not None:
+            # Older module used shutdown() rather than shutdown_voice().
+            fallback_name = "shutdown" if name == "shutdown_voice" else name
+            fn = getattr(voice_feedback, fallback_name, None)
         if fn is None:
             return None
         try:
             return fn(*args, **kwargs)
         except Exception as error:
             print("[Voice] ignored error:", repr(error), flush=True)
+            # If the integrated implementation exists but fails, try the
+            # legacy implementation without allowing errors into the GUI.
+            if voice_feedback is not None:
+                fallback_name = "shutdown" if name == "shutdown_voice" else name
+                fallback = getattr(voice_feedback, fallback_name, None)
+                if fallback is not None and fallback is not fn:
+                    try:
+                        return fallback(*args, **kwargs)
+                    except Exception as fallback_error:
+                        print("[Voice] legacy fallback ignored:", repr(fallback_error), flush=True)
             return None
 
     def _voice_announce_result(self, success, message, spoken_override=None):
@@ -547,12 +635,9 @@ class VoxyApp(tk.Tk):
         # مسح محتوى ملف auto_save.txt عند انتهاء الجلسة
         if hasattr(self.execution, "clear_auto_save"):
             self.execution.clear_auto_save()
-<<<<<<< Updated upstream
-=======
         self._closing = True
         self.continuous_listening = False
         self.wake_word.stop()
->>>>>>> Stashed changes
         self.mic_level.stop()
         self._vf("shutdown_voice")
         self.destroy()
@@ -575,6 +660,8 @@ class VoxyApp(tk.Tk):
     # -------------------------------------
 
     def _tick(self):
+        if self._closing:
+            return
         now = time.time() - self._t0
 
         if self.ui_state == "listening":
@@ -593,10 +680,9 @@ class VoxyApp(tk.Tk):
                 self.stage.update_anim(now, self.ui_state, self.level)
             if self.side_card is not None and self.side_card.winfo_exists():
                 self.side_card.update_level(now, self.level)
+            self.after(33, self._tick)
         except tk.TclError:
             pass
-
-        self.after(33, self._tick)
 
     # =====================================
     # MAIN INTERFACE
@@ -614,6 +700,7 @@ class VoxyApp(tk.Tk):
         self.sidebar.pack_propagate(False)
         tk.Frame(self.body, bg=P["side_line"], width=1).pack(side="left", fill="y")
 
+        # logo mark + name
         logo = tk.Canvas(self.sidebar, width=44, height=30, bg=P["side"],
                          highlightthickness=0)
         logo.pack(pady=(26, 0))
@@ -646,6 +733,7 @@ class VoxyApp(tk.Tk):
         self.side_card = SideCard(self.sidebar, P, self.family)
         self.side_card.pack(pady=(0, 20))
 
+        # right side: top bar + content
         main = tk.Frame(self.body, bg=P["bg"])
         main.pack(side="left", fill="both", expand=True)
 
@@ -697,12 +785,14 @@ class VoxyApp(tk.Tk):
         else:
             self._settings_page()
 
-<<<<<<< Updated upstream
-=======
-        if page == "Home" and self.continuous_listening and not self._audio_busy:
+        if (
+            page == "Home"
+            and self.continuous_listening
+            and not self._audio_busy
+            and not self.dictation_mode
+        ):
             self.after(150, self._start_wake_listener)
 
->>>>>>> Stashed changes
     def set_theme(self, light):
         if self.light_mode == light:
             return
@@ -743,10 +833,106 @@ class VoxyApp(tk.Tk):
         for widget in self.bottom.winfo_children():
             widget.destroy()
 
-        if self.notice:
+        if self.dictation_mode:
+            self._dictation_panel(self.bottom)
+        elif self.notice:
             self._notice_card(self.bottom)
         else:
             self._input_row(self.bottom)
+
+    def _dictation_panel(self, parent):
+        P = self.P
+
+        panel = tk.Frame(
+            parent, bg=P["card"], padx=14, pady=12,
+            highlightthickness=1, highlightbackground=P["line"]
+        )
+        panel.pack(fill="x", padx=8, pady=4)
+
+        tk.Label(
+            panel, text="VOICE DICTATION",
+            bg=P["card"], fg=P["text"],
+            font=self.f(11, "bold")
+        ).pack(anchor="w")
+
+        tk.Label(
+            panel, text=f"File: {self.dictation_file_name or ''}",
+            bg=P["card"], fg=P["muted"], font=self.f(9)
+        ).pack(anchor="w", pady=(3, 7))
+
+        # Scrollable transcript preview with Arabic display support.
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        preview_frame = tk.Frame(panel, bg=P["card"])
+        preview_frame.pack(fill="both", expand=True, pady=(0, 7))
+
+        preview_scrollbar = tk.Scrollbar(
+            preview_frame, orient="vertical"
+        )
+
+        self.dictation_text = tk.Text(
+            preview_frame, width=54, height=8, wrap="word",
+            bg=P["field"], fg=P["text"],
+            insertbackground=P["text"], relief="flat",
+            font=self.f(10), padx=8, pady=7,
+            yscrollcommand=preview_scrollbar.set,
+            undo=False
+        )
+
+        preview_scrollbar.configure(
+            command=self.dictation_text.yview
+        )
+
+        self.dictation_text.pack(
+            side="left", fill="both", expand=True
+        )
+        preview_scrollbar.pack(side="right", fill="y")
+
+        # Transform only the displayed copy; never modify the saved buffer.
+        display_text = get_display(
+            arabic_reshaper.reshape(self.dictation_buffer)
+        )
+
+        self.dictation_text.insert("1.0", display_text)
+        self.dictation_text.tag_configure("transcript", justify="right")
+        self.dictation_text.tag_add("transcript", "1.0", "end")
+        self.dictation_text.see("end")
+        self.dictation_text.configure(state="disabled")
+
+        state_text = (
+            "Paused — say 'resume writing' to continue"
+            if self.dictation_paused
+            else "Listening for your dictation…"
+        )
+        tk.Label(
+            panel, text=state_text,
+            bg=P["card"], fg=P["muted"], font=self.f(9)
+        ).pack(anchor="w", pady=(0, 8))
+
+        controls = tk.Frame(panel, bg=P["card"])
+        controls.pack(anchor="e")
+
+        pause_label = "Resume" if self.dictation_paused else "Pause"
+        pause_command = (
+            self._resume_dictation
+            if self.dictation_paused
+            else self._pause_dictation
+        )
+
+        tk.Button(
+            controls, text=pause_label, command=pause_command,
+            bg=P["field"], fg=P["text"], activebackground=P["card"],
+            relief="flat", bd=0, padx=14, pady=7,
+            font=self.f(9)
+        ).pack(side="left", padx=(0, 7))
+
+        tk.Button(
+            controls, text="Finish & Save", command=self._finish_dictation,
+            bg=ORANGE, fg="white", activebackground=ORANGE,
+            relief="flat", bd=0, padx=14, pady=7,
+            font=self.f(9, "bold")
+        ).pack(side="left")
 
     def _input_row(self, parent):
         P = self.P
@@ -843,6 +1029,7 @@ class VoxyApp(tk.Tk):
     def _dismiss_notice(self):
         self._vf("stop_speaking")
         self.notice = None
+        self._clear_followup_context()
         if hasattr(self.execution, "_sync_pending_candidates"):
             self.execution._sync_pending_candidates([])
         elif hasattr(self.execution, "last_search_candidates"):
@@ -857,16 +1044,6 @@ class VoxyApp(tk.Tk):
     # MICROPHONE
     # =====================================
 
-<<<<<<< Updated upstream
-    def start_listening(self):
-
-        if self._audio_busy:
-            return
-
-        self._vf("stop_speaking")
-
-        self._audio_busy = True
-=======
     def _on_wake_word(self):
         # Called from the wake detector thread after its microphone stream closes.
         try:
@@ -886,10 +1063,12 @@ class VoxyApp(tk.Tk):
             self.after(500, self._start_wake_listener)
             return
 
-        self._capture_mode = "followup"
+        self._clear_followup_context()
+        self._capture_mode = "command"
         self.status_message.set("Voxy heard you!")
-        if self.sound_feedback:
+        if self.sound_feedback and not self.has_greeted:
             self._vf("speak", "Hello there! Welcome, Voxy is at your service.")
+            self.has_greeted = True
 
         # Wait until the greeting finishes so it is not transcribed as the command.
         self.after(150, self._wait_for_greeting_then_listen)
@@ -907,16 +1086,22 @@ class VoxyApp(tk.Tk):
             not self._closing
             and self.continuous_listening
             and not self._audio_busy
+            and not self.dictation_mode
             and self.current_page == "Home"
         ):
+            self._clear_followup_context()
             self._capture_mode = "wake"
             self.ui_state = "idle"
             self.status_message.set("Waiting for “Voxy”…")
             self.wake_word.start()
 
     def start_listening(self, followup=False):
+
         if self._closing or self._audio_busy:
             return
+
+        if not followup and not self.dictation_mode:
+            self._clear_followup_context()
 
         # The wake detector has released its stream before its callback.
         self.wake_word.stop()
@@ -924,52 +1109,61 @@ class VoxyApp(tk.Tk):
 
         self._audio_busy = True
         self._capture_mode = "followup" if followup else "command"
->>>>>>> Stashed changes
+        self._is_followup_turn = bool(followup) and not self.dictation_mode
         self.ui_state = "listening"
         if not (self.notice and self.notice.get("clarification")):
             self.notice = None
             self._render_bottom()
 
-        self.status_message.set("Listening… Speak now!")
-<<<<<<< Updated upstream
+        if self.dictation_mode:
+            self.status_message.set(f"Dictating to {self.dictation_file_name}…")
+        else:
+            self.status_message.set(
+                "Listening for follow-up (7s)…" if followup else "Listening… Speak now!"
+            )
         self.mic_level.start()
 
         threading.Thread(
             target=self._audio_worker,
-=======
-        threading.Thread(
-            target=self._audio_worker,
             args=(followup,),
->>>>>>> Stashed changes
             daemon=True
         ).start()
 
     def _update_audio_status(self, message):
-<<<<<<< Updated upstream
 
         def update():
-            self.status_message.set(message)
+            if not self._closing:
+                self.status_message.set(message)
 
-        self.after(0, update)
+        try:
+            self.after(0, update)
+        except tk.TclError:
+            pass
 
-    def _audio_worker(self):
+    def _audio_worker(self, followup=False):
 
         try:
 
             recognized_text = listen_and_transcribe(
-                status_callback=self._update_audio_status
+                status_callback=self._update_audio_status,
+                start_timeout=(
+                    None if self.dictation_mode
+                    else (FOLLOWUP_WINDOW_SECONDS if followup else None)
+                )
             )
 
             self.after(
                 0,
                 self._process_recognized_speech,
-                recognized_text
+                recognized_text,
+                followup
             )
 
-        except Exception as error:
+        except TimeoutError as error:
 
-            print("AUDIO WORKER ERROR:", flush=True)
-            traceback.print_exc()
+            if str(error) == "FOLLOWUP_IDLE_TIMEOUT":
+                self.after(0, self._followup_timeout)
+                return
 
             self.after(
                 0,
@@ -977,117 +1171,215 @@ class VoxyApp(tk.Tk):
                 str(error)
             )
 
-    def _process_recognized_speech(self, recognized_text):
-
-=======
-        def update():
-            if not self._closing:
-                self.status_message.set(message)
-        try:
-            self.after(0, update)
-        except tk.TclError:
-            pass
-
-    def _audio_worker(self, followup=False):
-        try:
-            recognized_text = listen_and_transcribe(
-                status_callback=self._update_audio_status,
-                start_timeout=7 if followup else None
-            )
-            self.after(0, self._process_recognized_speech, recognized_text)
-        except TimeoutError as error:
-            if str(error) == "FOLLOWUP_IDLE_TIMEOUT":
-                self.after(0, self._followup_timeout)
-                return
-            self.after(0, self._show_audio_error, str(error))
         except Exception as error:
+
             print("AUDIO WORKER ERROR:", flush=True)
             traceback.print_exc()
+
             try:
-                self.after(0, self._show_audio_error, str(error))
+                self.after(
+                    0,
+                    self._show_audio_error,
+                    str(error)
+                )
             except tk.TclError:
                 pass
 
     def _followup_timeout(self):
+
         self._audio_busy = False
         self.mic_level.stop()
+        self._clear_followup_context()
+
         if self.continuous_listening and not self._closing:
             self._start_wake_listener()
 
-    def _process_recognized_speech(self, recognized_text):
->>>>>>> Stashed changes
+    def _pause_dictation(self):
+        if not self.dictation_mode or self.dictation_paused:
+            return
+
+        self.dictation_paused = True
+        self.status_message.set("Dictation paused. Microphone is still listening for controls.")
+        self._render_bottom()
+
+    def _resume_dictation(self):
+        if not self.dictation_mode or not self.dictation_paused:
+            return
+
+        self.dictation_paused = False
+        self.status_message.set("Dictation resumed. Speak now.")
+        self._render_bottom()
+
+        if not self._audio_busy:
+            self.after(300, self.start_listening)
+
+    def _finish_dictation(self):
+        if not self.dictation_mode:
+            return
+
+        output_path = Path(__file__).resolve().parent / self.dictation_file_name
+
+        try:
+            # Exclusive creation prevents overwriting an existing file.
+            with output_path.open("x", encoding="utf-8") as file:
+                file.write(self.dictation_buffer)
+
+        except FileExistsError:
+            self.status_message.set(
+                "That file already exists. Choose another filename."
+            )
+            self._render_bottom()
+            return
+
+        except Exception as error:
+            self.status_message.set(f"Could not save file: {error}")
+            self._render_bottom()
+            return
+
+        # Prevent an audio result still being processed from becoming a command.
+        self._ignore_next_audio_result = self._audio_busy
+
+        self.dictation_mode = False
+        self.dictation_paused = False
+        self.dictation_file_name = None
+        self.dictation_buffer = ""
+
+        self.notice = {
+            "ok": True,
+            "clarification": False,
+            "title": "Dictation Saved Successfully",
+            "message": f"Your text was saved to {output_path.name}",
+            "button": "Continue",
+            "command": self._clear_dictation_notice,
+        }
+        self.status_message.set("Dictation saved.")
+        self._render_bottom()
+
+    def _clear_dictation_notice(self):
+        self.notice = None
+        self._render_bottom()
+        if self.continuous_listening and not self._audio_busy and not self._closing:
+            self.after(300, self._start_wake_listener)
+
+    def _process_recognized_speech(self, recognized_text, followup=False):
+
         self._audio_busy = False
         self.mic_level.stop()
 
-        if not recognized_text or not recognized_text.strip():
-<<<<<<< Updated upstream
-
-            self._show_audio_error(
-                "No clear speech detected."
-            )
-
-=======
-            self._show_audio_error("No clear speech detected.")
->>>>>>> Stashed changes
+        if getattr(self, "_ignore_next_audio_result", False):
+            self._ignore_next_audio_result = False
             return
 
-        self.command_var.set(recognized_text)
+        if self.dictation_mode:
+
+            if not recognized_text or not recognized_text.strip():
+                self.status_message.set("No clear speech detected. Dictation is still active.")
+                self._render_bottom()
+                self.after(500, self._resume_listening)
+                return
+
+            spoken = recognized_text.strip()
+            normalized = spoken.lower().strip()
+
+            for mark in ".,!?؟،؛:،":
+                normalized = normalized.replace(mark, "")
+            normalized = " ".join(normalized.split())
+
+            pause_commands = {
+                "pause writing", "pause dictation", "stop writing",
+                "وقف الكتابة", "وقف الاملاء", "إيقاف مؤقت",
+                "وقف مؤقت", "استنى"
+            }
+
+            resume_commands = {
+                "resume writing", "resume dictation", "continue writing",
+                "كمل الكتابة", "استكمل الكتابة", "استكمل الاملاء",
+                "اكمل الكتابة"
+            }
+
+            finish_commands = {
+                "finish writing and save", "finish dictation",
+                "stop dictation and save", "save and finish",
+                "خلص الكتابة واحفظ", "انهي الكتابة واحفظ",
+                "انهاء الاملاء واحفظ", "احفظ وانهي"
+            }
+
+            if normalized in pause_commands:
+                self._pause_dictation()
+
+            elif normalized in resume_commands:
+                self._resume_dictation()
+
+            elif normalized in finish_commands:
+                self._finish_dictation()
+
+            elif self.dictation_paused:
+                # Ignore ordinary speech while paused.
+                self.status_message.set("Still paused. Say 'resume writing' to continue.")
+                self._render_bottom()
+
+            else:
+                self.dictation_buffer += (
+                    (" " if self.dictation_buffer else "") + spoken
+                )
+                self.status_message.set("Dictation updated.")
+                self._render_bottom()
+
+            if self.dictation_mode and not self._audio_busy:
+                self.after(400, self._resume_listening)
+
+            return
+
+        cleaned = (recognized_text or "").strip()
+        # Ignore empty or punctuation-only Whisper artifacts like "."
+        if not cleaned or not re.search(r"[\w\u0600-\u06FF]", cleaned):
+            if followup:
+                self._followup_timeout()
+            else:
+                self._show_audio_error("No clear speech detected.")
+            return
+
+        self._is_followup_turn = bool(followup)
+        self.command_var.set(cleaned)
         self.submit_command()
 
     def _show_audio_error(self, error_message):
-<<<<<<< Updated upstream
 
         self._audio_busy = False
         self.mic_level.stop()
+
+        # Ignore an audio error from a recording that was active
+        # when the user finished and saved dictation.
+        if getattr(self, "_ignore_next_audio_result", False):
+            self._ignore_next_audio_result = False
+            return
+
         self.ui_state = "idle"
 
         print("Audio error:", error_message, flush=True)
 
-        self.status_message.set("Listening error. Please try again.")
-
-        # لو في سؤال توضيحي أو تأكيد معلق، نحافظ عليه ونكمل الاستماع في نفس اللوب
-        if self.notice and self.notice.get("clarification"):
+        if self.dictation_mode:
+            self.status_message.set(
+                "Dictation is still active. Please try speaking again."
+            )
+            self._render_bottom()
             if self.continuous_listening:
                 self.after(1500, self._resume_listening)
             return
 
-        self.notice = {
-            "ok": False,
-            "clarification": False,
-            "title": "Microphone / Transcription Error",
-            "message": error_message,
-            "button": "Try Again",
-            "command": self.start_listening,
-        }
-        self._render_bottom()
-
-        if self.continuous_listening:
-            self.after(3000, self._resume_listening)
-
-    def _resume_listening(self):
-
-        if self._vf("is_speaking"):
-            self.after(300, self._resume_listening)
+        # لو في سؤال توضيحي أو تأكيد معلق، نحافظ عليه ونكمل الاستماع في نفس اللوب
+        if self.notice and self.notice.get("clarification"):
+            self.status_message.set("Listening error. Please try again.")
+            if self.continuous_listening and not self._closing:
+                self.after(1500, self._resume_listening)
             return
-
-        if (
-            self.continuous_listening
-            and not self._audio_busy
-            and self.current_page == "Home"
-        ):
-
-            self.start_listening()
-=======
-        self._audio_busy = False
-        self.mic_level.stop()
-        self.ui_state = "idle"
-        print("Audio error:", error_message, flush=True)
-        self.status_message.set("Listening error. Returning to wake-word mode…")
 
         if self.continuous_listening and not self._closing:
             # Do not restart command recording directly; return to the wake detector.
+            self.status_message.set("Listening error. Returning to wake-word mode…")
             self.after(1200, self._start_wake_listener)
         else:
+            self.status_message.set("Listening error. Please try again.")
             self.notice = {
                 "ok": False,
                 "clarification": False,
@@ -1099,17 +1391,24 @@ class VoxyApp(tk.Tk):
             self._render_bottom()
 
     def _resume_listening(self):
-        # Follow-up mode allows a response for 7 seconds; silence returns to wake mode.
+
         if self._closing or not self.continuous_listening or self._audio_busy:
             return
+
         if self._vf("is_speaking"):
             self.after(200, self._resume_listening)
             return
+
+        if self.dictation_mode:
+            if self.current_page == "Home":
+                self.start_listening(followup=False)
+            return
+
+        # Follow-up mode allows a response for 7 seconds; silence returns to wake mode.
         if self.current_page == "Home":
             self.start_listening(followup=True)
         else:
             self._start_wake_listener()
->>>>>>> Stashed changes
 
     # =====================================
     # COMMAND SUBMISSION
@@ -1124,6 +1423,14 @@ class VoxyApp(tk.Tk):
             self.status_message.set("Please enter a command first.")
 
             return
+
+        # If typed manually while within the 7s follow-up window, preserve context
+        if (
+            not self._is_followup_turn
+            and self._last_context_command
+            and time.monotonic() <= self._last_context_expires_at
+        ):
+            self._is_followup_turn = True
 
         self._processing_screen(command)
 
@@ -1144,6 +1451,38 @@ class VoxyApp(tk.Tk):
             args=(command,),
             daemon=True
         ).start()
+
+    # =====================================
+    # SECURITY CONFIRMATION
+    # =====================================
+
+    def request_delete_confirmation(self, item_name):
+
+        result = {"confirmed": False}
+        finished = threading.Event()
+
+        def show_dialog():
+
+            try:
+
+                result["confirmed"] = messagebox.askyesno(
+                    "Security Confirmation",
+                    (
+                        "Are you sure you want to delete "
+                        f"this item?\n\n{item_name}"
+                    ),
+                    parent=self
+                )
+
+            finally:
+                finished.set()
+
+        self.after(0, show_dialog)
+
+        if not finished.wait(timeout=120):
+            return False
+
+        return result["confirmed"]
 
     # =====================================
     # PIPELINE HELPERS
@@ -1194,6 +1533,48 @@ class VoxyApp(tk.Tk):
         return "\n".join(lines)
 
     # =====================================
+    # VOICE DICTATION
+    # =====================================
+
+    def _begin_dictation(self, file_name):
+
+        if not isinstance(file_name, str) or not file_name.strip():
+            self._result_screen(False, "Please provide a filename for dictation.")
+            return
+
+        file_name = file_name.strip()
+
+        # Only allow a simple filename inside the project directory.
+        if (
+            file_name in {".", ".."}
+            or Path(file_name).name != file_name
+            or "/" in file_name
+            or "\\" in file_name
+            or "\0" in file_name
+        ):
+            self._result_screen(False, "Invalid filename. Please use a simple filename.")
+            return
+
+        if not Path(file_name).suffix:
+            file_name += ".txt"
+        elif Path(file_name).suffix.lower() != ".txt":
+            self._result_screen(False, "Please use a .txt filename.")
+            return
+
+        self._clear_followup_context()
+        self.dictation_mode = True
+        self.dictation_paused = False
+        self.dictation_file_name = file_name
+        self.dictation_buffer = ""
+        self.ui_state = "idle"
+        self.command_var.set("")
+
+        self.notice = None
+        self.status_message.set(f"Dictation started: {file_name}")
+        self._render_bottom()
+        self.start_listening(followup=False)
+
+    # =====================================
     # GROQ + EXECUTION PIPELINE
     # =====================================
 
@@ -1201,17 +1582,27 @@ class VoxyApp(tk.Tk):
 
         needs_clarification = False
         spoken_override = None
+        structured_json = None
+        success = False
+        message = ""
 
         try:
+
+            effective_command = self._build_contextual_command(command)
 
             print(
                 f"\n[Pipeline] Processing command: {command}",
                 flush=True
             )
+            if effective_command != command:
+                print(
+                    f"[Pipeline] Contextualized prompt:\n{effective_command}",
+                    flush=True
+                )
 
             # Step 1: Understand command
             structured_json = self.command_engine.understand(
-                command
+                effective_command
             )
 
             print(
@@ -1284,6 +1675,21 @@ class VoxyApp(tk.Tk):
 
                 status = "Failed"
 
+            elif structured_json.get("intent") == "start_dictation":
+
+                file_name = structured_json.get("file_name")
+
+                print(
+                    "[Pipeline] Starting voice dictation. "
+                    "This request will NOT be sent to LinuxExecutor.",
+                    flush=True
+                )
+
+                self._voice_last_status = "Success"
+                self.after(0, self._add_history, command, "Success")
+                self.after(0, self._begin_dictation, file_name)
+                return
+
             else:
 
                 print(
@@ -1294,6 +1700,7 @@ class VoxyApp(tk.Tk):
                 # Step 6: Execute (Universal Voice Confirmation works via speech, no blocking popup)
                 result = self.execution.execute_actions(
                     structured_json,
+                    confirm_callback=self.request_delete_confirmation,
                     speak_feedback=False
                 )
 
@@ -1363,6 +1770,14 @@ class VoxyApp(tk.Tk):
             message = f"Execution error: {error}"
             status = "Failed"
 
+        # Save context for any follow-up command spoken within the next 7 seconds
+        if success or needs_clarification:
+            self._last_context_command = command
+            self._last_context_json = structured_json
+            self._last_context_result = message
+            self._last_context_expires_at = time.monotonic() + FOLLOWUP_WINDOW_SECONDS + 3.0
+        self._is_followup_turn = False
+
         print(
             f"[Pipeline] Final Status: {status}",
             flush=True
@@ -1430,7 +1845,7 @@ class VoxyApp(tk.Tk):
         if self.current_page == "Home":
             self._render_bottom()
 
-        if self.continuous_listening:
+        if self.continuous_listening and not self._closing:
             self.after(1500, self._resume_listening)
 
     # =====================================

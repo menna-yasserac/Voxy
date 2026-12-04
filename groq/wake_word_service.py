@@ -53,8 +53,7 @@ class WakeWordService:
         try:
             if self.model is None:
                 self.model = Model(
-                    wakeword_models=[str(self.model_path)],
-                    inference_framework="onnx"
+                    wakeword_model_paths=[str(self.model_path)]
                 )
 
             print("[WakeWord] Listening for Voxy...", flush=True)
