@@ -1,10 +1,9 @@
 """
 Voxy screen control:
-- Capture screen using GNOME screenshot portal on Wayland.
+- Capture screen using GNOME screenshot portal or fallback backends.
 - Detect Arabic and English text using OCR.
 - Find target text and calculate its screen coordinates.
-- Move the mouse to the target coordinates.
-- Perform a real mouse click using GNOME RemoteDesktop portal on Wayland.
+- Move the mouse and click using pyautogui.
 """
 
 import difflib
@@ -17,10 +16,13 @@ import time
 import unicodedata
 import uuid
 
-os.environ.setdefault(
-    "YDOTOOL_SOCKET",
-    f"/run/user/{os.getuid()}/.ydotool_socket"
-)
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    PYAUTOGUI_AVAILABLE = True
+except Exception:
+    pyautogui = None
+    PYAUTOGUI_AVAILABLE = False
 
 
 # =============================================================
@@ -272,217 +274,81 @@ class ScreenError(Exception):
 
 
 # =============================================================
-# MOUSE CONTROL - GNOME REMOTEDESKTOP PORTAL ON WAYLAND
+# MOUSE CONTROL - PYAUTOGUI
 # =============================================================
 
-def _wayland_remote_desktop_action(
-    x=None,
-    y=None,
-    button="left",
-    double=False,
-    click=True
-):
-    """Move mouse and/or click on Wayland using GNOME RemoteDesktop portal."""
-    if session_type() != "wayland":
-        return False, "Mouse control requires a Wayland session."
-
-    try:
-        from gi.repository import Gio, GLib
-    except ImportError:
-        return False, "Gio is unavailable. Install PyGObject for Wayland RemoteDesktop portal."
-
-    btn_code = {"left": 0x110, "right": 0x111, "middle": 0x112}.get(str(button).lower())
-    if click and not btn_code:
-        return False, f"Unsupported mouse button: {button}"
-
-    if x is not None and y is not None:
-        try:
-            x = int(round(float(x)))
-            y = int(round(float(y)))
-        except (TypeError, ValueError):
-            return False, "Invalid mouse coordinates."
-        if x < 0 or y < 0:
-            return False, "Mouse coordinates cannot be negative."
-
-    bus_name = "org.freedesktop.portal.Desktop"
-    portal_path = "/org/freedesktop/portal/desktop"
-
-    try:
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    except Exception as error:
-        return False, f"Could not connect to the session bus: {error}"
-
-    sender = bus.get_unique_name().replace(":", "").replace(".", "_")
-    loop = GLib.MainLoop()
-
-    def run_request(prefix, call_fn, timeout_sec=30):
-        token = f"voxy_{prefix}_{uuid.uuid4().hex[:8]}"
-        request_path = f"{portal_path}/request/{sender}/{token}"
-        state = {"response": None, "results": {}, "expired": False}
-
-        def on_response(conn, s_name, obj_path, iface, sig, params, user_data):
-            resp, res = params.unpack()
-            state["response"] = resp
-            state["results"] = res
-            loop.quit()
-
-        def on_timeout():
-            state["expired"] = True
-            loop.quit()
-            return False
-
-        sub = bus.signal_subscribe(
-            bus_name,
-            "org.freedesktop.portal.Request",
-            "Response",
-            request_path,
-            None,
-            Gio.DBusSignalFlags.NONE,
-            on_response,
-            None,
-        )
-
-        timer_id = GLib.timeout_add_seconds(timeout_sec, on_timeout)
-        try:
-            call_fn(token)
-            loop.run()
-        finally:
-            if not state["expired"]:
-                try:
-                    GLib.source_remove(timer_id)
-                except Exception:
-                    pass
-            bus.signal_unsubscribe(sub)
-
-        if state["expired"]:
-            raise ScreenError("RemoteDesktop portal request timed out.")
-        if state["response"] != 0:
-            raise ScreenError(f"RemoteDesktop portal rejected request (code: {state['response']}).")
-        return state["results"]
-
-    try:
-        session_res = run_request(
-            "sess",
-            lambda t: bus.call_sync(
-                bus_name,
-                portal_path,
-                "org.freedesktop.portal.RemoteDesktop",
-                "CreateSession",
-                GLib.Variant("(a{sv})", ({"session_handle_token": GLib.Variant("s", t)},)),
-                GLib.VariantType.new("(o)"),
-                Gio.DBusCallFlags.NONE,
-                10000,
-                None,
-            ),
-        )
-        session_handle = session_res.get("session_handle")
-        if not session_handle:
-            return False, "RemoteDesktop CreateSession returned no handle."
-
-        run_request(
-            "dev",
-            lambda t: bus.call_sync(
-                bus_name,
-                portal_path,
-                "org.freedesktop.portal.RemoteDesktop",
-                "SelectDevices",
-                GLib.Variant(
-                    "(oa{sv})",
-                    (
-                        session_handle,
-                        {
-                            "types": GLib.Variant("u", 1),
-                            "handle_token": GLib.Variant("s", t),
-                        },
-                    ),
-                ),
-                GLib.VariantType.new("(o)"),
-                Gio.DBusCallFlags.NONE,
-                10000,
-                None,
-            ),
-        )
-
-        run_request(
-            "start",
-            lambda t: bus.call_sync(
-                bus_name,
-                portal_path,
-                "org.freedesktop.portal.RemoteDesktop",
-                "Start",
-                GLib.Variant(
-                    "(osa{sv})",
-                    (session_handle, "", {"handle_token": GLib.Variant("s", t)}),
-                ),
-                GLib.VariantType.new("(o)"),
-                Gio.DBusCallFlags.NONE,
-                30000,
-                None,
-            ),
-            timeout_sec=30,
-        )
-
-        if x is not None and y is not None:
-            bus.call_sync(
-                bus_name,
-                portal_path,
-                "org.freedesktop.portal.RemoteDesktop",
-                "NotifyPointerMotionAbsolute",
-                GLib.Variant("(oua{sv}dd)", (session_handle, 0, {}, float(x), float(y))),
-                GLib.VariantType.new("()"),
-                Gio.DBusCallFlags.NONE,
-                5000,
-                None,
-            )
-            time.sleep(0.12)
-
-        if click:
-            clicks = 2 if double else 1
-            for _ in range(clicks):
-                for pressed in (1, 0):
-                    bus.call_sync(
-                        bus_name,
-                        portal_path,
-                        "org.freedesktop.portal.RemoteDesktop",
-                        "NotifyPointerButton",
-                        GLib.Variant("(oua{sv}iu)", (session_handle, 0, {}, btn_code, pressed)),
-                        GLib.VariantType.new("()"),
-                        Gio.DBusCallFlags.NONE,
-                        5000,
-                        None,
-                    )
-                    time.sleep(0.05)
-
-        if x is not None and y is not None and click:
-            return True, f"Clicked at ({x}, {y})."
-        if x is not None and y is not None:
-            return True, f"Mouse moved to ({x}, {y})."
-        return True, "Clicked at the current mouse position."
-
-    except ScreenError as error:
-        return False, str(error)
-    except Exception as error:
-        return False, f"RemoteDesktop action failed: {error}"
+def _normalize_btn(button):
+    btn = str(button or "left").lower()
+    if btn in ("left", "right", "middle"):
+        return btn
+    return None
 
 
 def move_mouse(x, y):
-    """
-    Move the mouse to absolute screen coordinates on Wayland.
-    """
-    return _wayland_remote_desktop_action(x=x, y=y, click=False)
+    """Move the mouse to absolute screen coordinates using pyautogui."""
+    if not PYAUTOGUI_AVAILABLE:
+        return False, "pyautogui is not installed."
+
+    try:
+        px = float(x)
+        py = float(y)
+    except (TypeError, ValueError):
+        return False, "Invalid mouse coordinates."
+
+    if px < 0 or py < 0:
+        return False, "Mouse coordinates cannot be negative."
+
+    try:
+        pyautogui.moveTo(px, py, duration=0.15)
+        return True, f"Mouse moved to ({int(px)}, {int(py)}) via pyautogui."
+    except Exception as error:
+        return False, f"pyautogui move failed: {error}"
 
 
 def click_xy(x, y, button="left", double=False):
-    """
-    Move the mouse to the specified coordinates
-    and perform a real mouse click on Wayland.
-    """
-    return _wayland_remote_desktop_action(x=x, y=y, button=button, double=double, click=True)
+    """Move the mouse to coordinates (x, y) and click using pyautogui."""
+    if not PYAUTOGUI_AVAILABLE:
+        return False, "pyautogui is not installed."
+
+    btn = _normalize_btn(button)
+    if not btn:
+        return False, f"Unsupported mouse button: {button}"
+
+    try:
+        px = float(x)
+        py = float(y)
+    except (TypeError, ValueError):
+        return False, "Invalid mouse coordinates."
+
+    if px < 0 or py < 0:
+        return False, "Mouse coordinates cannot be negative."
+
+    try:
+        pyautogui.moveTo(px, py, duration=0.15)
+        time.sleep(0.05)
+        clicks = 2 if double else 1
+        pyautogui.click(x=px, y=py, clicks=clicks, interval=0.08, button=btn)
+        return True, f"Clicked at ({int(px)}, {int(py)}) via pyautogui."
+    except Exception as error:
+        return False, f"pyautogui click failed: {error}"
 
 
 def click_here(button="left", double=False):
-    """Click at the current mouse position on Wayland."""
-    return _wayland_remote_desktop_action(x=None, y=None, button=button, double=double, click=True)
+    """Click at the current mouse position using pyautogui."""
+    if not PYAUTOGUI_AVAILABLE:
+        return False, "pyautogui is not installed."
+
+    btn = _normalize_btn(button)
+    if not btn:
+        return False, f"Unsupported mouse button: {button}"
+
+    try:
+        pos = pyautogui.position()
+        clicks = 2 if double else 1
+        pyautogui.click(x=pos.x, y=pos.y, clicks=clicks, interval=0.08, button=btn)
+        return True, f"Clicked at ({pos.x}, {pos.y}) via pyautogui."
+    except Exception as error:
+        return False, f"pyautogui click_here failed: {error}"
 
 
 # =============================================================
@@ -1285,7 +1151,7 @@ class ScreenController:
         return collected, image
 
     # ---------------------------------------------------------
-    # CLICK TEXT USING OCR COORDINATES
+    # CLICK TEXT USING OCR COORDINATES + PYAUTOGUI
     # ---------------------------------------------------------
 
     def click_text(
@@ -1297,11 +1163,10 @@ class ScreenController:
         confirm_callback=None
     ):
         """
-1. Capture screenshot.
-2. Find target using OCR.
-3. Calculate target center coordinates.
-4. Move mouse to those coordinates.
-5. Perform a real mouse click.
+        1. Capture screenshot.
+        2. Find target using OCR.
+        3. Calculate target center coordinates.
+        4. Move mouse and click using pyautogui.
         """
 
         label = str(label or "").strip()
@@ -1343,47 +1208,11 @@ class ScreenController:
                 "Please say a longer or more specific name."
             )
 
-        if (
-            not match["whole_line"]
-            and len(match["text"].split()) == 1
-        ):
+        x = match["x"] / self.scale
+        y = match["y"] / self.scale
 
-            question = (
-                f"Click '{match['text']}' "
-                f"(part of '{match['line_text']}')?"
-            )
-
-            if confirm_callback is None:
-                return False, (
-                    f"I only found '{label}' inside "
-                    f"'{match['line_text']}'. "
-                    "Please say the full name."
-                )
-
-            try:
-                approved = confirm_callback(question)
-
-            except Exception:
-                approved = False
-
-            if not approved:
-                return False, "Click cancelled."
-
-        # OCR coordinates are relative to the screenshot.
-        x = match["x"]
-        y = match["y"]
-
-        # Convert screenshot coordinates if a scale was configured.
-        x = x / self.scale
-        y = y / self.scale
-
-        print(
-            f"[Screen] Target: {match['text']}"
-        )
-
-        print(
-            f"[Screen] Coordinates: x={x:.1f}, y={y:.1f}"
-        )
+        print(f"[Screen] Target: {match['text']}")
+        print(f"[Screen] Coordinates: x={x:.1f}, y={y:.1f}")
 
         ok, message = click_xy(
             x,
@@ -1393,7 +1222,7 @@ class ScreenController:
         )
 
         if not ok:
-            return False, message
+            return False, f"Screenshot succeeded, but clicking failed: {message}"
 
         return True, (
             f"Clicked '{match['text']}' "
@@ -1408,13 +1237,13 @@ class ScreenController:
         return click_here(button, double)
 
     # ---------------------------------------------------------
-    # CLICK SEARCH RESULT USING OCR COORDINATES
+    # CLICK SEARCH RESULT USING OCR COORDINATES + PYAUTOGUI
     # ---------------------------------------------------------
 
     def click_search_result(self, index: int, image=None):
         """
         Detect search result headlines using OCR
-        and click the selected result using its coordinates.
+        and click the selected result using pyautogui.
         """
 
         if image is None:
@@ -1564,6 +1393,12 @@ class ScreenController:
             session
         ))
 
+        report.append((
+            "pyautogui",
+            PYAUTOGUI_AVAILABLE,
+            "available" if PYAUTOGUI_AVAILABLE else "pip install pyautogui"
+        ))
+
         try:
             import PIL
 
@@ -1599,36 +1434,6 @@ class ScreenController:
                 "sudo apt install tesseract-ocr tesseract-ocr-ara"
             ))
 
-        if session == "wayland":
-
-            report.append((
-                "ydotool",
-                bool(shutil.which("ydotool")),
-                (
-                    "found"
-                    if shutil.which("ydotool")
-                    else "sudo apt install ydotool"
-                )
-            ))
-
-        else:
-
-            report.append((
-                "Mouse control",
-                False,
-                "This implementation requires Wayland."
-            ))
-
-        report.append((
-            "wmctrl",
-            bool(shutil.which("wmctrl")),
-            (
-                "found"
-                if shutil.which("wmctrl")
-                else "not required for coordinate-based clicking"
-            )
-        ))
-
         return report
 
 
@@ -1641,7 +1446,7 @@ def _main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Voxy OCR and mouse control self test"
+        description="Voxy OCR and pyautogui self test"
     )
 
     parser.add_argument(

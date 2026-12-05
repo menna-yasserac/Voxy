@@ -29,6 +29,7 @@ from wake_word_service import WakeWordService
 from audio_service_AI import listen_and_transcribe
 from command_understanding import CommandUnderstanding
 from execution import LinuxExecutor
+from name_resolver import normalize_spoken_math
 
 # Backward-compatible fallback: older Voxy setups kept voice feedback in
 # a separate voice_feedback.py module.
@@ -164,15 +165,18 @@ class RButton(tk.Canvas):
 class Switch(tk.Canvas):
     """On/off switch used in Settings."""
 
-    def __init__(self, parent, value, command, bg, off_color):
+    def __init__(self, parent, value, command, bg, off_color, disabled=False):
         super().__init__(parent, width=50, height=28, bg=bg,
-                         highlightthickness=0, bd=0, cursor="hand2")
-        on = ORANGE if value else off_color
+                         highlightthickness=0, bd=0,
+                         cursor="" if disabled else "hand2")
+        on = off_color if disabled else (ORANGE if value else off_color)
         self.create_polygon(rrect_points(1, 1, 49, 27, 13),
                             smooth=True, fill=on, outline="")
         x = 36 if value else 14
-        self.create_oval(x - 10, 4, x + 10, 24, fill="white", outline="")
-        self.bind("<ButtonRelease-1>", lambda e: command())
+        knob_color = "#A0A0AC" if disabled else "white"
+        self.create_oval(x - 10, 4, x + 10, 24, fill=knob_color, outline="")
+        if not disabled:
+            self.bind("<ButtonRelease-1>", lambda e: command())
 
 
 class SideCard(tk.Canvas):
@@ -436,7 +440,8 @@ class VoxyApp(tk.Tk):
         self.history = []
         self.current_page = "Home"
 
-        self.sound_feedback = True
+        saved_settings = self._load_voice_settings()
+        self.sound_feedback = bool(saved_settings.get("voice_feedback", True))
         self.confirm_before_action = True
 
         self._audio_busy = False
@@ -461,7 +466,13 @@ class VoxyApp(tk.Tk):
         # voice feedback bookkeeping (integrated in audio_service_AI)
         self._voice_last_command = ""
         self._voice_last_status = None
+        self._voice_last_speak_success = False
         self._voice_proc_token = None
+
+        # Command debouncing state
+        self._last_cmd_norm = ""
+        self._last_cmd_ts = 0.0
+        self._executing_lock = threading.Lock()
 
         api_key = os.environ.get("GROQ_API_KEY")
 
@@ -473,6 +484,7 @@ class VoxyApp(tk.Tk):
 
         self.command_engine = CommandUnderstanding(api_key)
         self.execution = LinuxExecutor(understanding_engine=self.command_engine)
+        self.execution.on_exit_voxy = lambda: self.after(0, self._on_close)
 
         self.language = tk.StringVar(value="English")
         self.status_message = tk.StringVar(value="How Can I Help You Today ?")
@@ -601,18 +613,23 @@ class VoxyApp(tk.Tk):
     def _voice_announce_result(self, success, message, spoken_override=None):
         if not self.sound_feedback:
             self._voice_last_status = None
+            self._voice_last_speak_success = False
             return
 
         status = self._voice_last_status
         command = self._voice_last_command
+        speak_on_success = self._voice_last_speak_success
         self._voice_last_status = None
+        self._voice_last_speak_success = False
 
         if status in ("Needs Clarification", "Needs Confirmation"):
             self._vf("speak_clarification", spoken_override or message, context=command)
         elif success:
-            self._vf("speak_success", text=spoken_override, context=command)
+            # Speak only on direct queries / explicit spoken responses, stay quiet on routine actions
+            if speak_on_success:
+                self._vf("speak_success", text=spoken_override or message, context=command)
         else:
-            self._vf("speak_error", text=spoken_override, context=command)
+            self._vf("speak_error", text=spoken_override or message, context=command)
 
     def _voice_schedule_processing_hint(self, command):
         if not self.sound_feedback:
@@ -631,15 +648,25 @@ class VoxyApp(tk.Tk):
             self._vf("speak_status", context=command)
 
     def _on_close(self):
-        # مسح محتوى ملف auto_save.txt عند انتهاء الجلسة
-        if hasattr(self.execution, "clear_auto_save"):
-            self.execution.clear_auto_save()
+        if self._closing:
+            return
         self._closing = True
         self.continuous_listening = False
-        self.wake_word.stop()
-        self.mic_level.stop()
+        try:
+            self.wake_word.stop()
+        except Exception:
+            pass
+        try:
+            self.mic_level.stop()
+        except Exception:
+            pass
         self._vf("shutdown_voice")
-        self.destroy()
+        try:
+            self.quit()
+            self.destroy()
+        except Exception:
+            pass
+        threading.Timer(0.4, lambda: os._exit(0)).start()
 
     def _on_status(self, *args):
         if self.stage is not None and self.stage.winfo_exists():
@@ -832,9 +859,8 @@ class VoxyApp(tk.Tk):
         for widget in self.bottom.winfo_children():
             widget.destroy()
 
-        if self.dictation_mode:
-            self._dictation_panel(self.bottom)
-        elif self.notice:
+        # Standalone dictation GUI is excluded; Notepad handles file editing directly.
+        if self.notice:
             self._notice_card(self.bottom)
         else:
             self._input_row(self.bottom)
@@ -1064,12 +1090,8 @@ class VoxyApp(tk.Tk):
 
         self._clear_followup_context()
         self._capture_mode = "command"
-        self.status_message.set("Voxy heard you!")
-        if self.sound_feedback:
-            self._vf("speak", "Hello there! Welcome, Voxy is at your service.")
-
-        # Wait until the greeting finishes so it is not transcribed as the command.
-        self.after(150, self._wait_for_greeting_then_listen)
+        self.status_message.set("Listening…")
+        self.start_listening(followup=False)
 
     def _wait_for_greeting_then_listen(self):
         if self._closing or not self.continuous_listening or self._audio_busy:
@@ -1215,27 +1237,8 @@ class VoxyApp(tk.Tk):
         if not self.dictation_mode:
             return
 
-        output_path = Path(__file__).resolve().parent / self.dictation_file_name
-
-        try:
-            # Exclusive creation prevents overwriting an existing file.
-            with output_path.open("x", encoding="utf-8") as file:
-                file.write(self.dictation_buffer)
-
-        except FileExistsError:
-            self.status_message.set(
-                "That file already exists. Choose another filename."
-            )
-            self._render_bottom()
-            return
-
-        except Exception as error:
-            self.status_message.set(f"Could not save file: {error}")
-            self._render_bottom()
-            return
-
-        # Prevent an audio result still being processed from becoming a command.
         self._ignore_next_audio_result = self._audio_busy
+        ok, msg = self.execution.notepad_dictation_save_and_exit()
 
         self.dictation_mode = False
         self.dictation_paused = False
@@ -1243,14 +1246,14 @@ class VoxyApp(tk.Tk):
         self.dictation_buffer = ""
 
         self.notice = {
-            "ok": True,
+            "ok": ok,
             "clarification": False,
-            "title": "Dictation Saved Successfully",
-            "message": f"Your text was saved to {output_path.name}",
+            "title": "Notepad Saved & Closed" if ok else "Dictation Close Error",
+            "message": msg,
             "button": "Continue",
             "command": self._clear_dictation_notice,
         }
-        self.status_message.set("Dictation saved.")
+        self.status_message.set(msg)
         self._render_bottom()
 
     def _clear_dictation_notice(self):
@@ -1271,9 +1274,9 @@ class VoxyApp(tk.Tk):
         if self.dictation_mode:
 
             if not recognized_text or not recognized_text.strip():
-                self.status_message.set("No clear speech detected. Dictation is still active.")
+                self.status_message.set("No clear speech detected. Dictation in Notepad is active.")
                 self._render_bottom()
-                self.after(500, self._resume_listening)
+                self.after(400, self._resume_listening)
                 return
 
             spoken = recognized_text.strip()
@@ -1295,11 +1298,30 @@ class VoxyApp(tk.Tk):
                 "اكمل الكتابة"
             }
 
-            finish_commands = {
-                "finish writing and save", "finish dictation",
+            save_commands = {
+                "save", "save file", "احفظ", "احفظ الملف", "سيف", "احفظي"
+            }
+
+            exit_commands = {
+                "exit", "save and exit", "close file", "close notepad",
+                "finish writing", "finish writing and save", "finish dictation",
                 "stop dictation and save", "save and finish",
-                "خلص الكتابة واحفظ", "انهي الكتابة واحفظ",
-                "انهاء الاملاء واحفظ", "احفظ وانهي"
+                "اخرج", "اخرجي", "اقفل الملف", "اقفلي الملف", "اقفل النوتباد",
+                "احفظ واخرج", "خلص الكتابة", "خلص الكتابة واحفظ",
+                "انهي الكتابة واحفظ", "انهاء الاملاء واحفظ", "احفظ وانهي"
+            }
+
+            newline_commands = {
+                "new line", "newline", "next line",
+                "سطر جديد", "انزل سطر", "انزل سطر جديد", "انزلي سطر"
+            }
+
+            paragraph_commands = {
+                "new paragraph", "فقرة جديدة", "فقره جديده"
+            }
+
+            undo_commands = {
+                "undo", "تراجع", "امسح اخر حاجة", "امسح اخر سطر"
             }
 
             if normalized in pause_commands:
@@ -1308,23 +1330,56 @@ class VoxyApp(tk.Tk):
             elif normalized in resume_commands:
                 self._resume_dictation()
 
-            elif normalized in finish_commands:
+            elif normalized in save_commands:
+                def _do_save():
+                    ok_s, msg_s = self.execution.notepad_dictation_save()
+                    self.after(0, lambda: self.status_message.set(msg_s if ok_s else "Save failed."))
+                threading.Thread(target=_do_save, daemon=True).start()
+
+            elif normalized in exit_commands:
                 self._finish_dictation()
 
+            elif normalized in newline_commands:
+                threading.Thread(
+                    target=self.execution.notepad_dictation_key,
+                    args=("return",),
+                    daemon=True
+                ).start()
+                self.status_message.set("New line added.")
+
+            elif normalized in paragraph_commands:
+                def _do_para():
+                    self.execution.notepad_dictation_key("return")
+                    self.execution.notepad_dictation_key("return")
+                threading.Thread(target=_do_para, daemon=True).start()
+                self.status_message.set("New paragraph added.")
+
+            elif normalized in undo_commands:
+                threading.Thread(
+                    target=self.execution.notepad_dictation_key,
+                    args=("ctrl+z",),
+                    daemon=True
+                ).start()
+                self.status_message.set("Undid last edit.")
+
             elif self.dictation_paused:
-                # Ignore ordinary speech while paused.
                 self.status_message.set("Still paused. Say 'resume writing' to continue.")
                 self._render_bottom()
 
             else:
-                self.dictation_buffer += (
-                    (" " if self.dictation_buffer else "") + spoken
-                )
-                self.status_message.set("Dictation updated.")
-                self._render_bottom()
+                def _type_chunk(raw_text=spoken):
+                    segments = re.split(r"\b(?:new\s+line|newline|سطر\s+جديد)\b", raw_text, flags=re.IGNORECASE)
+                    for idx, seg in enumerate(segments):
+                        part = normalize_spoken_math(seg.strip())
+                        if part:
+                            self.execution.notepad_dictation_type(part + " ")
+                        if idx < len(segments) - 1:
+                            self.execution.notepad_dictation_key("return")
+                threading.Thread(target=_type_chunk, daemon=True).start()
+                self.status_message.set(f"Dictating in Notepad ({self.dictation_file_name})…")
 
             if self.dictation_mode and not self._audio_busy:
-                self.after(400, self._resume_listening)
+                self.after(350, self._resume_listening)
 
             return
 
@@ -1421,6 +1476,26 @@ class VoxyApp(tk.Tk):
             self.status_message.set("Please enter a command first.")
 
             return
+
+        # Debounce accidental duplicate command triggers within 2.0 seconds
+        norm_cmd = re.sub(r"\s+", " ", command.casefold()).strip()
+        now_ts = time.monotonic()
+        repeatable = any(
+            k in norm_cmd
+            for k in (
+                "scroll", "volume", "louder", "quieter", "undo", "back", "forward",
+                "click", "next", "انزل", "اطلع", "علي الصوت", "وطي الصوت", "زود", "قلل",
+                "تراجع", "ارجع", "دوس", "اضغط", "نعم", "لا", "اه", "تمام", "yes", "no"
+            )
+        )
+        if not repeatable and norm_cmd == self._last_cmd_norm and (now_ts - self._last_cmd_ts) < 2.0:
+            print(f"[Debounce] Ignored duplicate trigger: {command}", flush=True)
+            self.command_var.set("")
+            if self.continuous_listening and not self._audio_busy and not self._closing:
+                self.after(200, self._resume_listening)
+            return
+        self._last_cmd_norm = norm_cmd
+        self._last_cmd_ts = now_ts
 
         # If typed manually while within the 7s follow-up window, preserve context
         if (
@@ -1534,41 +1609,29 @@ class VoxyApp(tk.Tk):
     # VOICE DICTATION
     # =====================================
 
-    def _begin_dictation(self, file_name):
+    def _begin_dictation(self, file_name, parent_folder=None):
 
         if not isinstance(file_name, str) or not file_name.strip():
-            self._result_screen(False, "Please provide a filename for dictation.")
+            self._result_screen(False, "Please provide a filename for writing in Notepad.")
             return
 
-        file_name = file_name.strip()
-
-        # Only allow a simple filename inside the project directory.
-        if (
-            file_name in {".", ".."}
-            or Path(file_name).name != file_name
-            or "/" in file_name
-            or "\\" in file_name
-            or "\0" in file_name
-        ):
-            self._result_screen(False, "Invalid filename. Please use a simple filename.")
-            return
-
-        if not Path(file_name).suffix:
-            file_name += ".txt"
-        elif Path(file_name).suffix.lower() != ".txt":
-            self._result_screen(False, "Please use a .txt filename.")
+        ok_open, resolved, msg = self.execution.open_notepad_for_dictation(
+            file_name, parent_folder=parent_folder
+        )
+        if not ok_open or resolved is None:
+            self._result_screen(False, msg)
             return
 
         self._clear_followup_context()
         self.dictation_mode = True
         self.dictation_paused = False
-        self.dictation_file_name = file_name
+        self.dictation_file_name = resolved.name
         self.dictation_buffer = ""
         self.ui_state = "idle"
         self.command_var.set("")
 
         self.notice = None
-        self.status_message.set(f"Dictation started: {file_name}")
+        self.status_message.set(f"Dictating in Notepad: {resolved.name}")
         self._render_bottom()
         self.start_listening(followup=False)
 
@@ -1637,8 +1700,9 @@ class VoxyApp(tk.Tk):
                 and not actions
             ):
                 success = True
-                message = structured_json.get("response_text") or "Okay."
+                message = structured_json.get("response_text") or "How can I help?"
                 spoken_override = structured_json.get("spoken_feedback") or message
+                self._voice_last_speak_success = True
                 status = "Success"
 
             # Step 4: Unknown command with no actions
@@ -1651,7 +1715,7 @@ class VoxyApp(tk.Tk):
 
                 message = structured_json.get(
                     "response_text",
-                    "I couldn't identify the requested action."
+                    "I didn't catch that clearly. Please repeat."
                 )
 
                 status = "Failed"
@@ -1675,17 +1739,18 @@ class VoxyApp(tk.Tk):
 
             elif structured_json.get("intent") == "start_dictation":
 
-                file_name = structured_json.get("file_name")
+                file_name = structured_json.get("file_name") or structured_json.get("target")
+                parent_folder = structured_json.get("parent_folder")
 
                 print(
-                    "[Pipeline] Starting voice dictation. "
-                    "This request will NOT be sent to LinuxExecutor.",
+                    "[Pipeline] Starting Notepad voice dictation.",
                     flush=True
                 )
 
                 self._voice_last_status = "Success"
+                self._voice_last_speak_success = False
                 self.after(0, self._add_history, command, "Success")
-                self.after(0, self._begin_dictation, file_name)
+                self.after(0, self._begin_dictation, file_name, parent_folder)
                 return
 
             else:
@@ -1733,17 +1798,29 @@ class VoxyApp(tk.Tk):
                     success = False
                     needs_clarification = True
                     message = self._format_execution_result(result)
-                    spoken_override = "متأكدة إنك عايزة تكملي العملية دي؟ قولي موافقة أو إلغاء."
+                    spoken_override = message if len(message) <= 140 else "متأكدة إنك عايزة تكملي العملية دي؟ قولي موافقة أو إلغاء."
                     status = "Needs Confirmation"
                 elif result.get("needs_clarification"):
                     success = False
                     needs_clarification = True
                     message = self._format_execution_result(result)
-                    spoken_override = "لقيت أكتر من مسار، اختاري اللي عايزاه من القائمة."
+                    spoken_override = message if len(message) <= 140 else "لقيت أكتر من مسار، اختاري اللي عايزاه من القائمة."
                     status = "Needs Clarification"
                 else:
                     success = bool(result.get("success", False))
                     message = self._format_execution_result(result)
+                    query_intents = {
+                        "conversational_response", "get_time", "get_date",
+                        "get_temperature", "get_running_status", "get_metadata",
+                        "search_files", "find_duplicates",
+                    }
+                    res_intents = {
+                        r.get("intent") for r in (result.get("results") or [])
+                        if isinstance(r, dict)
+                    }
+                    if not res_intents and structured_json.get("intent"):
+                        res_intents.add(structured_json.get("intent"))
+                    self._voice_last_speak_success = bool(res_intents & query_intents)
 
                     if not message:
                         message = (
@@ -1987,10 +2064,44 @@ class VoxyApp(tk.Tk):
         panel.pack(fill="x")
 
         self._setting_row(panel, "◎", "Language", self._language_control)
-        self._setting_row(panel, "◖", "Sound Feedback", self._sound_control)
+        self._setting_row(panel, "◖", "Voice Feedback", self._sound_control)
         self._setting_row(panel, "◇", "Confirmation before action",
                           self._confirmation_control)
         self._setting_row(panel, "☼", "Mode", self._mode_control)
+
+    @staticmethod
+    def _settings_file_path():
+        return Path.home() / ".config" / "voxy" / "settings.json"
+
+    def _load_voice_settings(self):
+        import json
+        try:
+            path = self._settings_file_path()
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_voice_settings(self):
+        import json
+        try:
+            path = self._settings_file_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if path.exists():
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict):
+                        data = existing
+                except Exception:
+                    pass
+            data["voice_feedback"] = bool(self.sound_feedback)
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception as error:
+            print("[Settings] could not persist settings:", repr(error), flush=True)
 
     def _setting_row(self, parent, icon, title, control_builder):
         P = self.P
@@ -2046,8 +2157,9 @@ class VoxyApp(tk.Tk):
 
     def _set_sound(self, value):
 
-        self.sound_feedback = value
-        self._vf("set_voice_enabled", value)
+        self.sound_feedback = bool(value)
+        self._vf("set_voice_enabled", self.sound_feedback)
+        self._save_voice_settings()
         self.show_page("Settings")
 
     def _confirmation_control(self, row):

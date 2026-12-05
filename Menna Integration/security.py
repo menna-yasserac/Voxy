@@ -11,6 +11,7 @@ Drop-in API:
 
 import logging
 import math
+import os
 import re
 from pathlib import Path
 
@@ -20,18 +21,26 @@ log = logging.getLogger("voxy.security")
 class SecurityManager:
     # Keep this list aligned with ALL handlers in LinuxExecutor.execute_one.
     ALLOWED_INTENTS = {
-        "open_application", "close_application", "open_website",
-        "search_web", "search_video", "play_video", "open_local_file",
-        "select_search_result", "list_directory", "click", "click_element",
-        "type_text", "type_into_element", "list_ui_elements", "scroll",
+        "open_application", "close_application", "switch_application",
+        "open_website", "search_web", "search_video", "play_video",
+        "open_local_file", "select_search_result", "list_directory",
+        "click", "click_element", "type_text", "type_into_element",
+        "press_key", "list_ui_elements", "scroll",
         "go_back", "go_forward", "go_home", "increase_volume",
         "decrease_volume", "set_volume", "mute", "unmute",
         "create_structure", "delete_item", "move_item", "rename_item",
+        "copy_item", "get_metadata", "trash_item", "restore_item",
+        "list_trash", "empty_trash", "edit_text_file", "annotate_pdf",
+        "undo_last_action", "get_running_status",
+        "get_time", "get_date", "get_temperature",
+        "search_files", "zip_items", "unzip_archive",
+        "scaffold_folder", "organize_folder", "pin_folder", "find_duplicates",
         "confirm_action", "conversational_response",
     }
 
     MAX_TEXT_LENGTH = 5000
     MAX_NAME_LENGTH = 255
+    TEXT_EDIT_EXTENSIONS = {".txt"}
 
     # Every string field the AI may fill. Anything here must be a bounded str.
     TEXT_FIELDS = (
@@ -39,7 +48,8 @@ class SecurityManager:
         "folder_name", "file_name", "source_path", "destination_path",
         "new_name", "selected_path", "parent_folder", "response_text",
         "element_name", "element", "english_phonetic", "symbol_variant",
-        "action", "url", "parent_hint",
+        "action", "url", "parent_hint", "color", "mode",
+        "extension", "recency", "bookmark_name", "preset", "key",
     )
 
     # Top-level Home folders that must never be deleted / moved / renamed.
@@ -47,6 +57,14 @@ class SecurityManager:
         "Desktop", "Documents", "Downloads", "Pictures", "Music",
         "Videos", "Public", "Templates",
     )
+
+    # Sensitive files/folders inside Home that must never be accessed/modified.
+    SENSITIVE_HOME_NAMES = {
+        ".ssh", ".config", ".bashrc", ".bash_profile", ".bash_history",
+        ".profile", ".zshrc", ".zprofile", ".gnupg", ".pki", ".local",
+        ".mozilla", ".cache", ".var", ".env", "id_rsa", "id_ed25519",
+        "authorized_keys",
+    }
 
     # File types that can auto-run code or persist; never create/rename to these.
     BLOCKED_EXTENSIONS = {
@@ -113,12 +131,15 @@ class SecurityManager:
         return "/" in value or "\\" in value or value.startswith("~")
 
     def _inside_home(self, path, must_exist=False):
-        """Return (allowed, resolved_path); reject paths outside Home."""
+        """Return (allowed, resolved_path); reject paths outside Home using realpath."""
         try:
             candidate = Path(str(path)).expanduser()
             if not candidate.is_absolute():
                 candidate = self.home / candidate
-            resolved = candidate.resolve(strict=must_exist)
+            if must_exist:
+                resolved = candidate.resolve(strict=True)
+            else:
+                resolved = Path(os.path.realpath(str(candidate)))
             resolved.relative_to(self.home)
             return True, resolved
         except (OSError, RuntimeError, ValueError):
@@ -129,7 +150,10 @@ class SecurityManager:
             rel = resolved.relative_to(self.home)
         except ValueError:
             return True
-        return any(part.startswith(".") for part in rel.parts)
+        for part in rel.parts:
+            if part.startswith(".") or part.casefold() in self.SENSITIVE_HOME_NAMES:
+                return True
+        return False
 
     def _is_protected(self, resolved):
         return resolved in self._protected or resolved in self.protected_dirs
@@ -158,7 +182,7 @@ class SecurityManager:
             return None
 
         # Plain spoken name: only reject tricks.
-        if value.startswith(".") and not allow_hidden:
+        if (value.startswith(".") or value.casefold() in self.SENSITIVE_HOME_NAMES) and not allow_hidden:
             return f"{label} is a hidden/system name."
         if protect and protect_by_name and value.casefold() in self._protected_lower:
             return f"{label} is a protected folder."
@@ -242,16 +266,91 @@ class SecurityManager:
         """Return an error string, or None when the action is fine."""
         s = lambda k: (item.get(k) or "").strip() if isinstance(item.get(k), str) else ""
 
-        if intent == "delete_item":
+        if intent in ("delete_item", "trash_item"):
             names = [v for v in (s("file_name"), s("folder_name"), s("target"), s("application")) if v]
             if not names:
                 return "deletion target is missing."
+            perm = item.get("permanent")
+            if perm is not None and not isinstance(perm, bool):
+                return "invalid permanent flag."
             # The executor uses file_name -> folder_name -> target, so check all.
             for value in names:
                 err = self._check_user_path(value, "deletion target",
                                             protect=True, protect_by_name=False)
                 if err:
                     return err
+
+        elif intent == "restore_item":
+            names = [v for v in (s("file_name"), s("folder_name"), s("target")) if v]
+            if not names:
+                return "restore target is missing."
+            for value in names:
+                err = self._check_user_path(value, "restore target",
+                                            protect=False, protect_by_name=False)
+                if err:
+                    return err
+            dest = s("destination_path")
+            if dest:
+                err = self._check_user_path(dest, "destination", protect=False)
+                if err:
+                    return err
+
+        elif intent == "copy_item":
+            source = s("source_path") or s("target")
+            dest = s("destination_path")
+            if not source or not dest:
+                return "source and destination are required."
+            for value, label in ((source, "source"), (dest, "destination")):
+                err = self._check_user_path(value, label, protect=False)
+                if err:
+                    return err
+            err = self._check_extension(dest, "destination")
+            if err:
+                return err
+
+        elif intent == "get_metadata":
+            names = [v for v in (s("file_name"), s("folder_name"), s("target")) if v]
+            if not names:
+                return "target is missing."
+            for value in names:
+                err = self._check_user_path(value, "target", protect=False)
+                if err:
+                    return err
+
+        elif intent == "edit_text_file":
+            target = s("file_name") or s("target") or s("source_path")
+            if not target:
+                return "text file target is missing."
+            err = self._check_user_path(target, "text file", protect=True, protect_by_name=False)
+            if err:
+                return err
+            suffix = Path(target).suffix.lower()
+            if suffix and suffix not in self.TEXT_EDIT_EXTENSIONS:
+                return "text editing is restricted to .txt files only."
+            edit_action = s("action").lower()
+            if edit_action and edit_action not in ("append", "prepend", "replace", "write"):
+                return "unsupported text edit action."
+
+        elif intent == "annotate_pdf":
+            target = s("file_name") or s("target")
+            if target:
+                err = self._check_user_path(target, "PDF file", protect=False)
+                if err:
+                    return err
+                suffix = Path(target).suffix.lower()
+                if suffix and suffix != ".pdf":
+                    return "annotation is only supported for .pdf files."
+            pdf_action = s("action").lower()
+            if pdf_action and pdf_action not in (
+                "open", "set_color", "set_tool", "undo", "clear", "save", "close"
+            ):
+                return "unsupported PDF annotation action."
+            mode = s("mode").lower()
+            if mode and mode not in ("pen", "highlighter"):
+                return "unsupported PDF annotation mode."
+            color = s("color")
+            if color and not re.fullmatch(r"[A-Za-z0-9#_\-\s\u0600-\u06FF]{1,32}", color):
+                return "invalid pen color."
 
         elif intent == "move_item":
             source = s("source_path") or s("target")
@@ -268,7 +367,7 @@ class SecurityManager:
             new_name = s("new_name") or s("destination_path")
             if not source or not new_name:
                 return "current name and new name are required."
-            err = self._check_user_path(source, "source", protect=True)
+            err = self._check_user_path(source, "source", protect=True, protect_by_name=False)
             if err:
                 return err
             if re.search(r"[\\/]", new_name) or new_name.startswith("."):
@@ -286,6 +385,68 @@ class SecurityManager:
                     return err
             for field in ("folder_name", "file_name"):
                 err = self._check_relative_part(s(field), field)
+                if err:
+                    return err
+
+        elif intent == "scaffold_folder":
+            if s("target"):
+                err = self._check_user_path(s("target"), "target")
+                if err:
+                    return err
+            if s("folder_name"):
+                err = self._check_relative_part(s("folder_name"), "folder_name")
+                if err:
+                    return err
+            subfolders = item.get("subfolders")
+            if isinstance(subfolders, list):
+                if len(subfolders) > 30:
+                    return "too many subfolders requested."
+                for sub in subfolders:
+                    if not isinstance(sub, str):
+                        return "invalid subfolder name."
+                    err = self._check_relative_part(sub, "subfolder")
+                    if err:
+                        return err
+
+        elif intent in ("search_files", "organize_folder", "find_duplicates"):
+            for field in ("target", "parent_folder"):
+                if s(field):
+                    err = self._check_user_path(s(field), field, protect=False)
+                    if err:
+                        return err
+
+        elif intent == "zip_items":
+            src = s("source_path") or s("target")
+            if not src:
+                return "source to compress is missing."
+            err = self._check_user_path(src, "source", protect=False)
+            if err:
+                return err
+            dst = s("destination_path") or s("new_name")
+            if dst:
+                err = self._check_user_path(dst, "destination", protect=False)
+                if err:
+                    return err
+
+        elif intent == "unzip_archive":
+            src = s("source_path") or s("file_name") or s("target")
+            if not src:
+                return "archive file is missing."
+            err = self._check_user_path(src, "archive", protect=False)
+            if err:
+                return err
+            dst = s("destination_path")
+            if dst:
+                err = self._check_user_path(dst, "destination", protect=False)
+                if err:
+                    return err
+
+        elif intent == "pin_folder":
+            pin_action = s("action").lower()
+            if pin_action and pin_action not in ("pin", "open", "list", "unpin"):
+                return "unsupported pin action."
+            if s("target") and pin_action in ("pin", ""):
+                err = self._check_user_path(s("target"), "folder", protect=False)
                 if err:
                     return err
 
@@ -309,10 +470,10 @@ class SecurityManager:
 
         elif intent in ("open_local_file", "list_directory"):
             value = s("target")
-            if value and self._looks_like_path(value):
-                ok, _ = self._inside_home(value)
-                if not ok:
-                    return "path must be inside your Home folder."
+            if value and value.casefold() not in ("trash", "سلة المهملات", "المحذوفات", "المهملات", "recycle bin"):
+                err = self._check_user_path(value, "path", protect=False)
+                if err:
+                    return err
 
         elif intent in ("open_website", "search_video", "play_video"):
             for field in ("target", "url"):
@@ -342,9 +503,19 @@ class SecurityManager:
             if not math.isfinite(value) or not 0 <= value <= 100:
                 return "volume must be between 0 and 100."
 
-        elif intent in ("increase_volume", "decrease_volume", "scroll"):
-            default = 5 if "volume" in intent else 3
-            raw = item.get("amount", default)
+        elif intent in ("increase_volume", "decrease_volume"):
+            raw = item.get("amount", 10)
+            if isinstance(raw, bool):
+                return "invalid amount."
+            try:
+                amount = int(raw)
+            except (TypeError, ValueError):
+                return "invalid amount."
+            if not 1 <= amount <= 100:
+                return "amount must be between 1 and 100."
+
+        elif intent == "scroll":
+            raw = item.get("amount", 3)
             if isinstance(raw, bool):
                 return "invalid amount."
             try:
@@ -419,6 +590,91 @@ class SecurityManager:
         if not overwrite and (resolved.exists() or resolved.is_symlink()):
             return False, None, "A file with this name already exists."
         return True, resolved, "Write target is allowed."
+
+    def validate_path_inside_home(self, path, must_exist=True, allow_hidden=False):
+        """Verify any resolved path stays strictly inside Home (blocking symlink escapes)."""
+        ok, resolved = self._inside_home(path, must_exist=must_exist)
+        if not ok:
+            return False, None, "Access outside your Home folder is not allowed."
+        if not allow_hidden and self._is_hidden(resolved):
+            return False, None, "Hidden or system locations are not allowed."
+        return True, resolved, "Path is inside Home."
+
+    def validate_copy_target(self, source, destination, overwrite=False, target_is_final=False):
+        """Final check for copying inside Home: (ok, src, dst_path, message)."""
+        ok, src = self._inside_home(source, must_exist=True)
+        if not ok:
+            return False, None, None, "Source must be inside your Home folder."
+        if self._is_hidden(src):
+            return False, None, None, "Hidden or system locations are not allowed."
+
+        ok, dst_raw = self._inside_home(destination, must_exist=False)
+        if not ok:
+            return False, None, None, "Destination must be inside your Home folder."
+        if self._is_hidden(dst_raw):
+            return False, None, None, "Hidden or system locations are not allowed."
+
+        dst_path = (dst_raw / src.name) if (not target_is_final and dst_raw.is_dir()) else dst_raw
+        ok_final, dst_final = self._inside_home(dst_path, must_exist=False)
+        if not ok_final or self._is_hidden(dst_final):
+            return False, None, None, "Destination must stay inside your Home folder."
+
+        err = self._check_extension(dst_final.name, "destination")
+        if err:
+            return False, None, None, err
+
+        if src == dst_final:
+            return False, None, None, "Source and destination are the same."
+        if src.is_dir():
+            try:
+                dst_final.relative_to(src)
+                return False, None, None, "Cannot copy a folder into itself."
+            except ValueError:
+                pass
+        if not overwrite and (dst_final.exists() or dst_final.is_symlink()):
+            return False, src, dst_final, "An item with the same name already exists."
+        return True, src, dst_final, "Copy target is allowed."
+
+    def validate_text_edit_target(self, path):
+        """Final check for text editing: strictly existing non-hidden .txt file inside Home."""
+        ok, resolved, msg = self.validate_path_inside_home(path, must_exist=True, allow_hidden=False)
+        if not ok:
+            return False, None, msg
+        if resolved.is_dir():
+            return False, None, "Cannot edit a folder as a text file."
+        if resolved.suffix.lower() not in self.TEXT_EDIT_EXTENSIONS:
+            return False, None, "Text editing is restricted to .txt files only."
+        return True, resolved, "Text edit target is allowed."
+
+    def validate_pdf_target(self, path):
+        """Final check for PDF viewing/annotation inside Home."""
+        ok, resolved, msg = self.validate_path_inside_home(path, must_exist=True, allow_hidden=False)
+        if not ok:
+            return False, None, msg
+        if resolved.is_dir() or resolved.suffix.lower() != ".pdf":
+            return False, None, "Target must be an existing .pdf file inside Home."
+        return True, resolved, "PDF target is allowed."
+
+    def validate_archive_member_path(self, dest_root: Path, member_name: str):
+        """Validate a single zip/tar member path against Zip-Slip and Home escapes."""
+        raw = str(member_name or "").replace("\\", "/")
+        if not raw or raw.startswith("/") or "\x00" in raw or re.match(r"^[A-Za-z]:", raw):
+            return False, None, f"Unsafe archive path: {member_name}"
+        parts = [p for p in raw.split("/") if p]
+        if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+            return False, None, f"Unsafe or hidden archive member: {member_name}"
+        ok_root, resolved_root = self._inside_home(dest_root, must_exist=False)
+        if not ok_root or self._is_hidden(resolved_root):
+            return False, None, "Extraction root must be inside your Home folder."
+        candidate = resolved_root.joinpath(*parts)
+        ok_mem, resolved_mem = self._inside_home(candidate, must_exist=False)
+        if not ok_mem or self._is_hidden(resolved_mem):
+            return False, None, f"Archive member escapes Home: {member_name}"
+        try:
+            resolved_mem.relative_to(resolved_root)
+        except ValueError:
+            return False, None, f"Archive member escapes extraction folder: {member_name}"
+        return True, resolved_mem, "Archive member is safe."
 
 
 # ----------------------------------------------------------------------
@@ -498,3 +754,20 @@ if __name__ == "__main__":
         print(sm.validate_delete_target(home / "Documents"))
         print(sm.validate_write_target(home / "Documents" / "a.txt"))
         print(sm.validate_write_target(home / "Documents" / "new.txt"))
+
+        case("copy inside home", {"intent": "copy_item", "source_path": "a.txt",
+                                  "destination_path": "Documents"}, True)
+        case("copy outside home", {"intent": "copy_item", "source_path": "/etc/passwd",
+                                   "destination_path": "Documents"}, False)
+        case("metadata inside home", {"intent": "get_metadata", "target": "a.txt"}, True)
+        case("metadata outside home", {"intent": "get_metadata", "target": "/etc/hosts"}, False)
+        case("trash item", {"intent": "trash_item", "target": "a.txt"}, True)
+        case("restore item", {"intent": "restore_item", "target": "a.txt"}, True)
+        case("edit txt allowed", {"intent": "edit_text_file", "target": "a.txt",
+                                    "action": "append", "content": "hello"}, True)
+        case("edit python blocked", {"intent": "edit_text_file", "target": "script.py",
+                                      "action": "append", "content": "x"}, False)
+        case("edit shell blocked", {"intent": "edit_text_file", "target": "run.sh",
+                                     "action": "replace", "content": "x"}, False)
+        case("annotate pdf allowed", {"intent": "annotate_pdf", "target": "slides.pdf",
+                                        "color": "red", "mode": "pen"}, True)

@@ -123,6 +123,7 @@ Choose the most appropriate intent from these execution capabilities:
 
 open_application
 close_application
+switch_application
 open_website
 search_web
 search_video
@@ -134,6 +135,7 @@ click
 click_element
 type_text
 type_into_element
+press_key
 scroll
 go_back
 go_forward
@@ -146,8 +148,28 @@ unmute
 create_structure
 start_dictation
 delete_item
+trash_item
+restore_item
+list_trash
+empty_trash
 move_item
+copy_item
 rename_item
+get_metadata
+edit_text_file
+annotate_pdf
+undo_last_action
+get_running_status
+get_time
+get_date
+get_temperature
+search_files
+zip_items
+unzip_archive
+scaffold_folder
+organize_folder
+pin_folder
+find_duplicates
 confirm_action
 conversational_response
 unknown
@@ -172,12 +194,19 @@ Opening:
 - If the destination is unclear, ask for clarification.
 
 Closing:
-- If the user wants to exit or close an application, use close_application.
-- Put the application name in target.
+- If the user wants to exit or close an application, website tab/window, or folder, use close_application.
+- Put the application/site/folder name in target.
 - Never interpret closing as opening.
 - Use conversation context for expressions such as
   "close it", "اقفله", or "اقفل البرنامج ده".
 - Do not assume an application name if the context does not identify it.
+
+Switching / Focusing & General Active-App Interaction:
+- To focus or switch to an already-open application or go back to the previous window, use `switch_application` with `target` set to the app/window name (or `target="previous"` for switching back).
+- Interaction applies generally across ANY open application (such as Calculator, Terminal, Browser, Text Editor, VS Code, etc.):
+  - Use `type_text` or `type_into_element` to enter text or expressions (for example, typing `"5+3="` or `"12*4"` into Calculator, or text into any focused app).
+  - Use `click_element` to press visible buttons/controls by label.
+  - Use `press_key` (with `key` e.g. `"Return"`, `"Tab"`, `"Escape"`, `"ctrl+c"`, `"ctrl+v"`, `"ctrl+s"`, `"ctrl+w"`) for keyboard actions/shortcuts.
 
 ==================================================
 5. SEARCH AND VIDEO
@@ -231,6 +260,16 @@ a result from the previous search.
 If the user asks to play a video but there is no identifiable video
 or previous search context, ask for the missing title or search.
 
+Clicking a video already visible on screen (when YouTube/browser is already open):
+- If the user is already on YouTube or referring to videos currently visible on screen
+  (e.g., "افتح فيديو كذا", "شغل فيديو أحمد", "افتح الفيديو بتاع قناة كذا",
+  "click the video about X", or saying a partial title / channel name without explicitly
+  asking to search for a new query):
+  Prefer `click_element` with `target` set to the spoken video title fragment or channel name
+  (or `play_video` with `query` set to that exact fragment/channel name and `platform = "youtube"`).
+- Do NOT turn a command to open/play a visible video on the current screen into a brand-new
+  search unless the user explicitly asks to search/find on YouTube. 
+  
 ==================================================
 6. CLICKING SCREEN ELEMENTS
 ==================================================
@@ -325,11 +364,13 @@ Understand all natural expressions that change audio volume.
 
 increase_volume:
 - amount = requested change.
-- default amount = 5 when unspecified.
+- default amount = 10 when unspecified or when saying "a little" / "شوية".
+- use larger step (e.g. 25) when saying "a lot" / "كتير" / "جداً".
 
 decrease_volume:
 - amount = requested change.
-- default amount = 5 when unspecified.
+- default amount = 10 when unspecified or when saying "a little" / "شوية".
+- use larger step (e.g. 25) when saying "a lot" / "كتير" / "جداً".
 
 set_volume:
 - value = requested final percentage.
@@ -407,14 +448,41 @@ or folder.
   spoken symbol words like "underscore", "dash", "slash", "star", "dot", etc.
 
 Use create_structure ONLY when the user explicitly asks to create or make a new file or folder.
-Never use create_structure when the user asks to open, list, move, rename, or delete an existing file/folder.
+Never use create_structure when the user asks to open, list, copy, move, rename, edit, or delete an existing file/folder.
 
-Use delete_item when the user asks to delete a file or folder.
+Use delete_item (or trash_item) when the user asks to delete or move a file or folder to Trash.
+- Normal delete/trash moves the item safely into Trash inside Home.
+- Only if the user explicitly asks for permanent/irreversible deletion (e.g., "delete permanently", "permanently remove", "احذف نهائياً", "امسح نهائي"), set `permanent` = true.
+
+Use restore_item when the user asks to restore or recover a deleted item from Trash/Recycle Bin (e.g., "restore report.pdf", "رجّع ملف notes من سلة المهملات", "استرجع فولدر OS").
+- Extract the item name into `target` (and optional custom destination into `destination_path`).
+
+Use list_trash when the user asks to view/open Trash or see recently deleted files (e.g., "show trash", "open trash", "what was deleted recently", "اعرض سلة المهملات", "افتح سلة المهملات", "ايه اللي اتمسح").
+Use empty_trash ONLY when the user explicitly asks to empty/clear the entire Trash permanently (e.g., "empty trash", "فرغ سلة المهملات").
+
+Use get_metadata when the user asks for file/folder details, size, permissions, type, or timestamps (e.g., "show metadata of report.pdf", "حجم ملف notes.txt إيه؟", "معلومات عن فولدر OS", "details of Downloads/a.txt").
+- Extract the item name/path into `target` (and `parent_folder` if specified).
+
+Use edit_text_file ONLY when the user asks to edit, append, prepend, or replace text inside an existing `.txt` file (e.g., "append hello to notes.txt", "اضف سطر جديد في ملف todo.txt", "اكتب سلام في notes.txt", "replace text in notes.txt with hello").
+- Extract filename/path into `target` (or `file_name`), text into `content` (or `text`), and edit mode into `action` (`"append"`, `"prepend"`, or `"replace"`, default `"append"`).
+- Text editing is ONLY for simple `.txt` files (do NOT route code/script editing requests as editable code modifications).
+
+Use annotate_pdf when the user asks to draw, highlight, write with a pen on a PDF, select/change pen or highlighter color, undo/clear strokes, or save an annotated PDF (e.g., "open slides.pdf with pen", "use red pen on lecture.pdf", "change pen color to yellow", "غير لون القلم للأزرق", "استخدم هايلايتر أصفر", "undo pen", "clear annotations", "save annotated pdf").
+- Extract PDF name into `target` (if mentioned), action into `action` (`"open"`, `"set_color"`, `"set_tool"`, `"undo"`, `"clear"`, `"save"`, `"close"`), color into `color`, and tool into `mode` (`"pen"` or `"highlighter"`).
+- Do NOT use `annotate_pdf` for normal PDF opening ("open lecture.pdf" -> `open_local_file`) or scrolling ("scroll down" / "انزل تحت" -> `scroll`).
 
 Use rename_item when the user asks to rename a file or folder
 (e.g., "غير اسم فولدر OS لـ Linux" or "rename report.pdf to final.pdf").
 Extract the current item name/path into `source_path` (and `target`),
 and the new name into `new_name` (and `destination_path`).
+
+Use copy_item when the user asks to copy or duplicate a file or folder to another location inside Home
+(e.g., "copy report.pdf to Documents", "copy folder OS to Desktop", "انسخ ملف notes.txt إلى Downloads", "اعمل نسخة من فولدر test جوه Documents", "انسخ test.txt من Downloads لـ Desktop").
+- Extract the item name/path to copy into `source_path` (and `target` if needed).
+- Extract the destination folder/path into `destination_path`.
+- Extract `parent_folder` if the user specifies where the source lives (e.g., "copy report.pdf from Downloads to Documents" -> `source_path` = "Downloads/report.pdf" or `source_path` = "report.pdf" + `parent_folder` = "Downloads", `destination_path` = "Documents").
+- Never guess missing source or destination paths; if unclear or missing, set `needs_clarification` = true and ask one short question.
+- Never return "unsupported" for copying files or folders—ALWAYS use `copy_item`.
 
 Use move_item when the user asks to move a file or folder
 from one location to another.
@@ -425,6 +493,44 @@ Extract the destination folder name/path into destination_path.
 Never guess missing source or destination paths.
 If either path is unclear or missing, set needs_clarification = true
 and ask one short question.
+
+NEW FILE FEATURES INSIDE HOME:
+- Use search_files when the user asks to search or filter files inside the current folder or Home
+  by partial name, file type/extension, or recency/date.
+  Extract search query into `query` or `target`, extension (e.g. "pdf", "txt", "images") into `extension`,
+  recency (e.g. "today", "recent", "اليوم") into `recency`, and parent folder into `parent_folder`.
+
+- Use zip_items when the user asks to compress/archive a file or folder into a zip.
+  Extract source into `source_path` (and `target`), archive name into `destination_path` or `new_name`.
+
+- Use unzip_archive when the user asks to extract an archive.
+  Extract archive into `source_path` or `file_name`, destination into `destination_path`.
+
+- Use scaffold_folder when the user asks to create a folder with a set of subfolders in one command
+  (e.g., "اعمل فولدر project وجواه src و docs و tests", "create folder web with subfolders html, css, js").
+  Extract parent into `target`, main folder into `folder_name`, and subfolder names as a list in `subfolders`.
+
+- Use organize_folder when the user asks to organize/group files by extension into corresponding folders
+  (e.g., "نظم الفولدر حسب الامتداد", "organize files by type", "رتب ملفات Downloads").
+  Extract target folder into `target`.
+
+- Use pin_folder when the user asks to bookmark/pin a folder under a convenient name or open a pinned folder
+  (e.g., "ثبت فولدر OS", "pin folder Projects as Work", "افتح الفولدر المثبت Work", "اعرض الفولدرات المثبتة").
+  action = "pin", "open", "list", or "unpin".
+  target = folder path/name, bookmark_name = alias name.
+
+- Use find_duplicates when the user asks to find/scan for duplicate files
+  (e.g., "ابحث عن الملفات المكررة", "find duplicate files in Downloads").
+  Extract target folder into `target`.
+
+- Use undo_last_action when the user asks to undo, revert, or cancel the last completed file/system action
+  (e.g., "تراجع", "undo", "الغي اخر عملية", "ارجع في كلامك").
+
+SYSTEM QUERIES (TIME, DATE, TEMPERATURE, RUNNING STATUS):
+- Use get_time for time queries ("الساعة كام", "what time is it", "the time").
+- Use get_date for date queries ("تاريخ النهاردة", "what is today's date", "date").
+- Use get_temperature for temperature queries ("درجة الحرارة كام", "what is the temperature").
+- Use get_running_status when asking what is running ("شغال ايه دلوقتي", "what is running now", "active apps", "البرامج الشغالة").
 
 Example:
 "Move report.pdf from Downloads to Documents"
@@ -558,8 +664,8 @@ Return the action.
 If the intention is clear but an essential target is missing:
 Set needs_clarification = true and ask one short question.
 
-If the request is genuinely ambiguous:
-Do not guess. Ask one short question.
+If the request is genuinely ambiguous, noisy, garbled, or incomplete:
+Do not guess or run a random command. Set needs_clarification = true and ask briefly to repeat/clarify in `response_text` (in the user's language).
 
 If the user is greeting or asking a general question
 without requesting a computer operation:
@@ -619,6 +725,15 @@ Use exactly this structure for the main result:
   "source_path": null,
   "destination_path": null,
   "new_name": null,
+  "color": null,
+  "mode": null,
+  "permanent": null,
+  "subfolders": null,
+  "extension": null,
+  "recency": null,
+  "bookmark_name": null,
+  "preset": null,
+  "key": null,
   "response_text": null,
   "confidence": 0.0,
   "needs_clarification": false,
@@ -723,11 +838,77 @@ class CommandUnderstanding:
                 return res
 
         # 2. أوامر مباشرة سريعة بدون انتظار API
+        # Close Voxy
+        if re.match(r"^(close voxy|exit voxy|quit voxy|اقفل فوكسي|اخرج من فوكسي|مع السلامة يا فوكسي|باي باي يا فوكسي|اقفل البرنامج|اخرج من البرنامج)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "close_application"
+            res["target"] = "voxy"
+            res["confidence"] = 1.0
+            return res
+
+        # Time, Date, Temperature
+        if re.match(r"^(what time is it|time|the time|الساعة كام|الساعه كام|الوقت كام|كم الساعة|الوقت ايه)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_time"
+            res["confidence"] = 1.0
+            return res
+
+        if re.match(r"^(what is the date|what is today's date|today's date|date|تاريخ النهاردة|تاريخ النهارده|التاريخ كام|النهارده كام|النهاردة كام|تاريخ اليوم)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_date"
+            res["confidence"] = 1.0
+            return res
+
+        if re.match(r"^(what is the temperature|temperature|weather temperature|درجة الحرارة كام|درجه الحراره كام|الحرارة كام|درجة الحرارة)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_temperature"
+            res["confidence"] = 1.0
+            return res
+
+        # Running status
+        if re.match(r"^(what is running( now)?|running now|active apps|active windows|running apps|running processes|ايه اللي شغال( دلوقتي)?|شغال ايه دلوقتي|البرامج الشغالة|البرامج الشغاله|التطبيقات المفتوحة|ايه مفتوح دلوقتي|البرامج المفتوحة)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_running_status"
+            res["confidence"] = 1.0
+            return res
+
+        # Undo / Cancel
+        if re.match(r"^(undo|undo that|revert|تراجع|الغي اخر حاجة|ارجع في كلامك|تراجع عن اخر امر)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "undo_last_action"
+            res["confidence"] = 1.0
+            return res
+
+        # Volume increments (10 default, 5 for little, 20 for lot)
+        if re.match(r".*(علي الصوت كتير|ارفع الصوت كتير|زود الصوت كتير|volume up a lot|turn it up a lot).*", cleaned):
+            res = self._empty_action()
+            res.update({"intent": "increase_volume", "amount": 25})
+            res["confidence"] = 0.99
+            return res
+
+        if re.match(r".*(وطي الصوت كتير|قلل الصوت كتير|اخفض الصوت كتير|volume down a lot|turn it down a lot).*", cleaned):
+            res = self._empty_action()
+            res.update({"intent": "decrease_volume", "amount": 25})
+            res["confidence"] = 0.99
+            return res
+
+        if re.match(r".*(علي الصوت شوية|ارفع الصوت شوية|زود الصوت شوية|volume up a little|turn it up a little).*", cleaned):
+            res = self._empty_action()
+            res.update({"intent": "increase_volume", "amount": 10})
+            res["confidence"] = 0.99
+            return res
+
+        if re.match(r".*(وطي الصوت شوية|قلل الصوت شوية|اخفض الصوت شوية|volume down a little|turn it down a little).*", cleaned):
+            res = self._empty_action()
+            res.update({"intent": "decrease_volume", "amount": 10})
+            res["confidence"] = 0.99
+            return res
+
         fast_map = [
             (r"^(increase volume|volume up|علي الصوت|عليه الصوت|زود الصوت|ارفع الصوت)$",
-             {"intent": "increase_volume", "amount": 5}),
+             {"intent": "increase_volume", "amount": 10}),
             (r"^(decrease volume|volume down|وطي الصوت|قلل الصوت|اخفض الصوت)$",
-             {"intent": "decrease_volume", "amount": 5}),
+             {"intent": "decrease_volume", "amount": 10}),
             (r"^(mute|mute volume|اكتم الصوت|كتم الصوت|اسكت)$",
              {"intent": "mute"}),
             (r"^(unmute|unmute volume|شغل الصوت|الغي كتم الصوت|فك الكتم)$",
@@ -808,6 +989,20 @@ Return the required JSON structure only.
             result = json.loads(raw_response)
 
             result = self._normalize_result(result)
+            # Low-confidence / unclear speech guard: ask to repeat instead of executing a random command
+            if (
+                not result.get("needs_clarification")
+                and not result.get("actions")
+                and result.get("intent") not in ("conversational_response", "confirm_action")
+                and (result.get("intent") == "unknown" or float(result.get("confidence") or 0.0) < 0.45)
+            ):
+                lang = detect_language(str(command))
+                msg = (
+                    "مسمعتش بوضوح، ممكن تعيدي تاني؟"
+                    if lang == "ar"
+                    else "I didn't catch that clearly. Could you please repeat?"
+                )
+                return self._clarification(msg)
             self._restore_name_case(result, command)
             self._apply_video_context(result)
             self._prepare_voice_metadata(result, command)
@@ -844,12 +1039,18 @@ Return the required JSON structure only.
 
         for action in actions:
             if action.get("intent") not in (
-                "create_structure", "start_dictation", "delete_item",
-                "open_local_file", "list_directory", "move_item", "rename_item"
+                "create_structure", "start_dictation", "delete_item", "trash_item",
+                "restore_item", "open_local_file", "list_directory", "move_item",
+                "copy_item", "rename_item", "get_metadata", "edit_text_file", "annotate_pdf",
+                "search_files", "zip_items", "unzip_archive", "scaffold_folder",
+                "organize_folder", "pin_folder", "find_duplicates"
             ):
                 continue
 
-            for field in ("folder_name", "file_name", "target", "parent_folder", "source_path", "new_name"):
+            for field in (
+                "folder_name", "file_name", "target", "parent_folder",
+                "source_path", "destination_path", "new_name", "bookmark_name"
+            ):
                 value = action.get(field)
 
                 if isinstance(value, str) and value:
@@ -883,6 +1084,15 @@ Return the required JSON structure only.
             "source_path": None,
             "destination_path": None,
             "new_name": None,
+            "color": None,
+            "mode": None,
+            "permanent": None,
+            "subfolders": None,
+            "extension": None,
+            "recency": None,
+            "bookmark_name": None,
+            "preset": None,
+            "key": None,
             "response_text": None,
             "confidence": 0.0,
             "needs_clarification": False
@@ -903,6 +1113,7 @@ Return the required JSON structure only.
         allowed_intents = {
             "open_application",
             "close_application",
+            "switch_application",
             "open_website",
             "search_web",
             "search_video",
@@ -914,6 +1125,7 @@ Return the required JSON structure only.
             "click_element",
             "type_text",
             "type_into_element",
+            "press_key",
             "scroll",
             "go_back",
             "go_forward",
@@ -926,8 +1138,28 @@ Return the required JSON structure only.
             "create_structure",
             "start_dictation",
             "delete_item",
+            "trash_item",
+            "restore_item",
+            "list_trash",
+            "empty_trash",
             "move_item",
+            "copy_item",
             "rename_item",
+            "get_metadata",
+            "edit_text_file",
+            "annotate_pdf",
+            "undo_last_action",
+            "get_running_status",
+            "get_time",
+            "get_date",
+            "get_temperature",
+            "search_files",
+            "zip_items",
+            "unzip_archive",
+            "scaffold_folder",
+            "organize_folder",
+            "pin_folder",
+            "find_duplicates",
             "confirm_action",
             "conversational_response",
             "unknown"

@@ -137,6 +137,54 @@ def detect_language(text):
     return None
 
 
+def detect_predominant_language(text, fallback=None):
+    """Return strictly 'ar' or 'en' (or *fallback* if text has no letters).
+
+    When *text* mixes Arabic and English, determines the predominant language
+    by counting Arabic-script words vs Latin-script words (with matrix-language
+    and character-count tie-breakers). Never returns a third language.
+    """
+    safe_fallback = fallback if fallback in ("ar", "en") else None
+    text = text or ""
+    ar_chars = len(_AR.findall(text))
+    en_chars = len(_LAT.findall(text))
+    if ar_chars == 0 and en_chars == 0:
+        return safe_fallback
+    if ar_chars > 0 and en_chars == 0:
+        return "ar"
+    if en_chars > 0 and ar_chars == 0:
+        return "en"
+
+    ar_words = 0
+    en_words = 0
+    first_lang = None
+    for token in text.split():
+        has_ar = bool(_AR.search(token))
+        has_en = bool(_LAT.search(token))
+        if has_ar and not has_en:
+            ar_words += 1
+            if first_lang is None:
+                first_lang = "ar"
+        elif has_en and not has_ar:
+            en_words += 1
+            if first_lang is None:
+                first_lang = "en"
+        elif has_ar and has_en:
+            # Mixed token (e.g., "للـsystem"): count toward Arabic matrix
+            ar_words += 1
+            if first_lang is None:
+                first_lang = "ar"
+
+    if ar_words > en_words:
+        return "ar"
+    if en_words > ar_words:
+        return "en"
+    # Tied word count (e.g., "افتح Chrome"): prefer matrix (first) language
+    if first_lang in ("ar", "en"):
+        return first_lang
+    return "ar" if ar_chars >= en_chars else "en"
+
+
 def clean_text(text):
     """Strip symbols/markup the engine would read badly and cap the length."""
     text = str(text or "").replace("_", " ")
@@ -183,37 +231,28 @@ def _normalize_rate(rate):
 
 TEMPLATES = {
     "success": {
-        "ar": ["تمام، المهمة خلصت بنجاح.",
-               "تمام، الأمر اتنفذ بنجاح.",
-               "خلصت، المهمة اتنفذت."],
-        "en": ["Done. Your command was executed successfully.",
-               "All set, the task is complete.",
-               "Your command has been executed successfully."],
-        "mixed": ["تمام، your task is completed successfully.",
-                  "تمام، the command was executed successfully."],
+        "ar": ["تمام.", "الأمر اتنفذ."],
+        "en": ["Done.", "All set."],
+        "mixed": ["تمام، done."],
     },
     "error": {
-        "ar": ["حصلت مشكلة أثناء تنفيذ الأمر.",
-               "معلش، مقدرتش أنفذ الأمر ده."],
-        "en": ["Sorry, I couldn't complete this operation.",
-               "Something went wrong while running that command."],
-        "mixed": ["معلش، I couldn't complete this operation.",
-                  "حصلت مشكلة، the command failed."],
+        "ar": ["حصلت مشكلة أثناء التنفيذ.",
+               "معلش، مقدرتش أنفذ الأمر."],
+        "en": ["Sorry, I couldn't complete that.",
+               "Something went wrong."],
+        "mixed": ["معلش، something went wrong."],
     },
     "status": {
-        "ar": ["ثانية واحدة، أنا بجهز طلبك.",
-               "لحظة واحدة، لسه بشتغل على طلبك."],
-        "en": ["One moment, I'm processing your request.",
-               "Hang on, I'm still working on it."],
-        "mixed": ["ثانية واحدة، I'm processing your request."],
+        "ar": ["ثانية واحدة."],
+        "en": ["One moment."],
+        "mixed": ["ثانية واحدة."],
     },
     "clarify": {
-        "ar": ["محتاج توضيح أكتر عشان أنفذ الأمر."],
-        "en": ["I need a bit more detail to do that."],
-        "mixed": ["محتاج توضيح أكتر، could you clarify?"],
+        "ar": ["محتاج توضيح أكتر."],
+        "en": ["Please clarify your choice."],
+        "mixed": ["محتاج توضيح."],
     },
 }
-
 
 class ProviderUnavailable(Exception):
     """Provider can never work in this environment (e.g. package missing)."""
@@ -233,21 +272,40 @@ class TTSProvider:
 
 
 class EdgeTTSProvider(TTSProvider):
-    """Microsoft Edge online voices via the `edge-tts` package (pip install edge-tts)."""
+    """Microsoft Edge online voices via the `edge-tts` package (pip install edge-tts).
+
+    Default voices:
+      Arabic:  ar-SA-ZariyahNeural (Modern Standard Arabic)
+      English: en-US-AriaNeural
+    """
 
     name = "edge"
+
+    # Sensible defaults – Modern Standard Arabic and natural US English.
+    _DEFAULT_AR = "ar-SA-ZariyahNeural"
+    _DEFAULT_EN = "en-US-AriaNeural"
 
     def __init__(self, ar_voice=None, en_voice=None, mixed_strategy=None,
                  timeout=10.0):
         self.ar_voice = ar_voice or os.environ.get(
-            "VOXY_TTS_AR_VOICE", "ar-EG-SalmaNeural")
+            "VOXY_TTS_AR_VOICE", self._DEFAULT_AR)
         self.en_voice = en_voice or os.environ.get(
-            "VOXY_TTS_EN_VOICE", "en-US-AriaNeural")
+            "VOXY_TTS_EN_VOICE", self._DEFAULT_EN)
+
         self.mixed_strategy = (
             mixed_strategy
             or os.environ.get("VOXY_TTS_MIXED_STRATEGY", "single")
         ).lower()
         self.timeout = timeout
+
+    def select_voice(self, lang):
+        """Return the appropriate voice name for *lang*.
+
+        lang: 'ar' | 'en' | 'mixed' (mixed -> Arabic voice)
+        """
+        if lang == "en":
+            return self.en_voice
+        return self.ar_voice
 
     def cache_id(self, lang, rate):
         return "|".join((self.name, self.ar_voice, self.en_voice,
@@ -256,13 +314,15 @@ class EdgeTTSProvider(TTSProvider):
     def plan(self, text, lang):
         """[(text, voice)] segments to synthesize and concatenate."""
         if lang == "en":
-            return [(text, self.en_voice)]
+            return [(text, self.select_voice("en"))]
         if lang == "mixed" and self.mixed_strategy == "split":
+            ar_v = self.select_voice("ar")
+            en_v = self.select_voice("en")
             return [
-                (chunk, self.ar_voice if kind == "ar" else self.en_voice)
+                (chunk, ar_v if kind == "ar" else en_v)
                 for kind, chunk in split_by_script(text)
             ]
-        return [(text, self.ar_voice)]
+        return [(text, self.select_voice("ar"))]
 
     def synthesize(self, text, lang, rate):
         try:
@@ -336,9 +396,11 @@ class VoiceFeedback:
         self._enabled = bool(enabled) and self._provider is not None
         self._rate = _normalize_rate(
             rate if rate is not None else os.environ.get("VOXY_TTS_RATE"))
-        self._default_lang = (
+        raw_default = (
             default_lang or os.environ.get("VOXY_VOICE_DEFAULT_LANG", "en")
         )
+        self._default_lang = raw_default if raw_default in ("ar", "en") else "en"
+        self._last_lang = self._default_lang
         self._cache_dir = self._init_cache(cache_dir)
 
         self._q = queue.Queue()
@@ -404,7 +466,9 @@ class VoiceFeedback:
                 if item is not _STOP:
                     self._pending -= 1
             self._last_end = time.monotonic()
-        self._terminate(proc)
+        # Only terminate subprocess processes; Python playback stops via gen check
+        if proc and proc != "python_play":
+            self._terminate(proc)
 
     def is_speaking(self):
         with self._lock:
@@ -432,20 +496,46 @@ class VoiceFeedback:
     def _speak_kind(self, kind, text, context):
         try:
             if text:
-                return self.speak(text)
-            lang = detect_language(context) or self._default_lang
+                fallback = detect_predominant_language(
+                    context, fallback=self._last_lang
+                ) or self._last_lang
+                lang = detect_predominant_language(
+                    text, fallback=fallback
+                ) or fallback
+                return self.speak(text, lang=lang)
+            lang = detect_predominant_language(
+                context, fallback=self._last_lang
+            ) or self._last_lang
             return self.speak(self._pick(kind, lang), lang=lang)
         except Exception as error:
             log.warning("speak_%s() ignored error: %r", kind, error)
             return False
 
     def _pick(self, kind, lang):
-        options = TEMPLATES[kind].get(lang) or TEMPLATES[kind]["en"]
-        last = self._last_pick.get((kind, lang))
+        effective_lang = self._resolve_lang(lang)
+        options = TEMPLATES[kind].get(effective_lang) or TEMPLATES[kind]["en"]
+        last = self._last_pick.get((kind, effective_lang))
         choices = [o for o in options if o != last] or options
         choice = random.choice(choices)
-        self._last_pick[(kind, lang)] = choice
+        self._last_pick[(kind, effective_lang)] = choice
         return choice
+
+    def _resolve_lang(self, lang, text=None, context=None):
+        """Resolve *lang* strictly to 'ar' or 'en'.
+
+        For 'mixed', determines the predominant language from *text* or
+        *context*. Falls back to the latest interaction language (_last_lang)
+        or _default_lang — never a third language.
+        """
+        if lang in ("ar", "en"):
+            return lang
+        if lang == "mixed":
+            detected = detect_predominant_language(
+                text or context, fallback=self._last_lang
+            )
+            if detected in ("ar", "en"):
+                return detected
+        return self._last_lang if self._last_lang in ("ar", "en") else self._default_lang
 
     def _enqueue(self, text, lang, interrupt):
         if not self._enabled:
@@ -453,8 +543,16 @@ class VoiceFeedback:
         cleaned = clean_text(text)
         if not cleaned:
             return False
-        if lang not in ("ar", "en", "mixed"):
-            lang = detect_language(cleaned) or self._default_lang
+        if lang in ("ar", "en"):
+            effective_lang = lang
+        elif lang == "mixed":
+            effective_lang = self._resolve_lang("mixed", text=cleaned)
+        else:
+            effective_lang = detect_predominant_language(
+                cleaned, fallback=self._last_lang
+            ) or self._last_lang
+        if effective_lang in ("ar", "en"):
+            self._last_lang = effective_lang
         if interrupt:
             self.stop_speaking()
 
@@ -474,7 +572,7 @@ class VoiceFeedback:
             gen = self._gen
 
         self._ensure_worker()
-        self._q.put((cleaned, lang, gen, now))
+        self._q.put((cleaned, effective_lang, gen, now))
         return True
 
     def _ensure_worker(self):
@@ -581,21 +679,68 @@ class VoiceFeedback:
     def _player_cmd(self, path):
         path = str(path)
         if shutil.which("ffplay"):
-            return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path]
+            return [("subprocess", ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])]
         if shutil.which("mpv"):
-            return ["mpv", "--no-video", "--really-quiet", path]
+            return [("subprocess", ["mpv", "--no-video", "--really-quiet", path])]
         if shutil.which("mpg123"):
-            return ["mpg123", "-q", path]
+            return [("subprocess", ["mpg123", "-q", path])]
+        if shutil.which("ffmpeg"):
+            # Windows: ffmpeg piped into the default sound device is not practical
+            # here; fall through to Python playback.
+            pass
+        # Python-based fallback: sounddevice + soundfile (works on Windows)
+        try:
+            import soundfile  # noqa: F401
+            import sounddevice  # noqa: F401
+            return [("python", path)]
+        except ImportError:
+            pass
         return None
 
+    def _play_python(self, path, gen):
+        """Play an audio file using sounddevice + soundfile (Python-only, cross-platform)."""
+        try:
+            import soundfile as sf
+            import sounddevice as sd_play
+
+            data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+            # Play in small blocks so we can honour interrupt (gen change)
+            block = max(512, sr // 20)  # ~50 ms blocks
+            sd_play.stop()
+            with self._lock:
+                self._proc = "python_play"
+            try:
+                for start in range(0, len(data), block):
+                    if gen != self._gen:
+                        break
+                    chunk = data[start: start + block]
+                    sd_play.play(chunk, samplerate=sr)
+                    sd_play.wait()
+            finally:
+                sd_play.stop()
+                with self._lock:
+                    if self._proc == "python_play":
+                        self._proc = None
+        except Exception as exc:
+            log.warning("Python audio playback failed: %r", exc)
+
     def _play(self, path, gen):
-        cmd = self._player_cmd(path)
-        if cmd is None:
+        player = self._player_cmd(path)
+        if player is None:
             if not self._warned_no_player:
                 self._warned_no_player = True
-                log.warning("No audio player found. Install one: "
-                            "sudo apt install ffmpeg   (or mpv / mpg123)")
+                log.warning(
+                    "No audio player found. "
+                    "Install ffmpeg (Linux: sudo apt install ffmpeg) "
+                    "or pip install sounddevice soundfile."
+                )
             return
+        kind, payload = player[0]
+        if kind == "python":
+            self._play_python(payload, gen)
+            return
+        # Subprocess player
+        cmd = payload
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -676,6 +821,15 @@ def set_voice_enabled(enabled):
 
 def set_voice_rate(rate):
     return _get_voice().set_rate(rate)
+
+
+def get_voice_status():
+    v = _get_voice()
+    return {
+        "enabled": v._enabled,
+        "last_lang": v._last_lang,
+        "provider": getattr(v._provider, "name", None),
+    }
 
 
 def shutdown_voice():
@@ -823,19 +977,71 @@ def transcribe_audio(audio_source, status_callback=None):
         with open(audio_source, "rb") as audio:
             file_tuple = (Path(audio_source).name, audio.read())
 
-    result = client.audio.transcriptions.create(
-        file=file_tuple,
-        model="whisper-large-v3-turbo",
-        response_format="json",
-        temperature=0.0
+    # Bias recognition strictly to Arabic and English (including dialects and code-switching)
+    bias_prompt = (
+        "أوامر فوكسي باللهجة المصرية والعربية الفصحى والإنجليزية فقط: "
+        "Voxy, open Firefox, Downloads, Documents, Desktop, OS, PDF, Notepad, Trash, "
+        "افتح، اقفل، امسح، انسخ، انقل، غير اسم، احفظ، اخرج، سطر جديد، الساعة كام، درجة الحرارة، شغال ايه دلوقتي."
     )
 
+    try:
+        result = client.audio.transcriptions.create(
+            file=file_tuple,
+            model="whisper-large-v3-turbo",
+            response_format="verbose_json",
+            temperature=0.0,
+            prompt=bias_prompt
+        )
+    except Exception:
+        result = client.audio.transcriptions.create(
+            file=file_tuple,
+            model="whisper-large-v3-turbo",
+            response_format="json",
+            temperature=0.0,
+            prompt=bias_prompt
+        )
+
+    text = (getattr(result, "text", "") or "").strip()
+    detected_lang = str(getattr(result, "language", "unknown") or "unknown").strip().lower()
+
+    # Normalize stray Persian/Urdu lookalike letters sometimes emitted by Whisper for Arabic
+    text = text.replace("ی", "ي").replace("ک", "ك")
+
+    # Guard against random 3rd language outputs: allow only Arabic, basic Latin, digits, punctuation
+    allowed_langs = {"ar", "arabic", "en", "english", "unknown", ""}
+    has_non_ar_en_script = bool(
+        re.search(r"[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FFa-zA-Z0-9\s.,!?:;'\"()\[\]\-+*/=^><√%@#&_\\\u060C\u061B\u061F]", text)
+    )
+    if text and (detected_lang not in allowed_langs or has_non_ar_en_script):
+        # Retry once locked to Arabic on the same in-memory audio buffer
+        try:
+            retry = client.audio.transcriptions.create(
+                file=file_tuple,
+                model="whisper-large-v3-turbo",
+                response_format="json",
+                language="ar",
+                temperature=0.0,
+                prompt=bias_prompt
+            )
+            retry_text = (getattr(retry, "text", "") or "").strip().replace("ی", "ي").replace("ک", "ك")
+            if retry_text and not re.search(r"[^\u0600-\u06FFa-zA-Z0-9\s.,!?:;'\"()\-+*/=^><√%@#&_\\\u060C\u061B\u061F]", retry_text):
+                text = retry_text
+                detected_lang = "ar"
+            else:
+                text = ""
+        except Exception:
+            if has_non_ar_en_script:
+                text = ""
+
     elapsed = time.perf_counter() - start_time
-    print(f"[Timing] Transcription took {elapsed:.3f}s", flush=True)
+    print(f"[Timing] Transcription took {elapsed:.3f}s (lang={detected_lang})", flush=True)
+
+    if text and not re.search(r"[\u0600-\u06FFa-zA-Z0-9]", text):
+        text = ""
 
     return {
-        "text": result.text.strip(),
-        "language": getattr(result, "language", "unknown"),
+        "text": text,
+        "language": detected_lang,
         "load_time": 0,
         "transcribe_time": elapsed
     }

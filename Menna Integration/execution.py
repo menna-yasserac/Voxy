@@ -8,6 +8,9 @@ import difflib
 import subprocess
 import urllib.request
 import urllib.error
+import zipfile
+import hashlib
+import glob
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,7 +22,22 @@ from audio_service_AI import (
     speak_error,
     speak_success,
 )
+from name_resolver import (
+    BilingualNameResolver,
+    compact_text,
+    normalize_text,
+    normalize_spoken_math,
+)
+from pdf_annotator import normalize_pen_color, write_annotator_command
 from security import SecurityManager
+
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    PYAUTOGUI_AVAILABLE = True
+except Exception:
+    pyautogui = None
+    PYAUTOGUI_AVAILABLE = False
 
 try:
     from atspi_controller import ATSPIController
@@ -30,15 +48,35 @@ except (ImportError, OSError):
 
 try:
     from screen_control import (
-        ScreenController, is_dangerous, is_here, strip_ui_words, session_type
+        ScreenController, is_dangerous, is_here, strip_ui_words, session_type, click_xy
     )
     SCREEN_CONTROL_AVAILABLE = True
 except ImportError:
     ScreenController = None
     SCREEN_CONTROL_AVAILABLE = False
 
+    def is_dangerous(_label):
+        return False
+
+    def is_here(_label):
+        return False
+
+    def strip_ui_words(label):
+        return str(label or "")
+
     def session_type():
         return (os.environ.get("XDG_SESSION_TYPE") or "x11").lower()
+
+    def click_xy(x, y, button="left", double=False):
+        if not PYAUTOGUI_AVAILABLE:
+            return False, "pyautogui is not installed."
+        try:
+            px, py = float(x), float(y)
+            pyautogui.moveTo(px, py, duration=0.15)
+            pyautogui.click(x=px, y=py, clicks=(2 if double else 1), button=button)
+            return True, f"Clicked at ({int(px)}, {int(py)}) via pyautogui."
+        except Exception as err:
+            return False, str(err)
 
 
 def which(name):
@@ -80,14 +118,35 @@ class LinuxExecutor:
         "notepad": ["gnome-text-editor", "gedit", "xed", "mousepad", "kate"],
     }
 
-    def __init__(self, understanding_engine=None):
+    def __init__(self, understanding_engine=None, security_manager=None):
         self.understanding_engine = understanding_engine
-        self.security = SecurityManager()
+        self.security = security_manager or SecurityManager()
+        self.name_resolver = BilingualNameResolver()
+        self.active_pdf_path = None
+        self.pdf_annotator_proc = None
 
         self.last_video_query = None
         self.last_video_ids = []
         self.last_video_titles = []
         self.last_web_search_query = None
+
+        # Track currently open / active directory strictly inside Home
+        self.current_directory = self.security.home
+        self.dir_history = []
+        self.last_context_kind = None
+        # Focus history stack to restore focus smoothly
+        self.focus_history = []
+        # Undo stack for reversing file actions
+        self.undo_stack = []
+        # Optional callback registered by VoxyApp for genuine shutdown
+        self.on_exit_voxy = None
+        # Active Notepad dictation state
+        self.notepad_proc = None
+        self.notepad_file_path = None
+        self.notepad_win_id = None
+
+        # Pinned folders storage
+        self.pinned_folders_file = Path.home() / ".local" / "share" / "voxy" / "pinned_folders.json"
 
         # حالة الاختيار المتعدد المعلقة (Disambiguation Loop) لجميع العمليات
         self.last_search_candidates = []
@@ -103,10 +162,6 @@ class LinuxExecutor:
         self.memory_file = Path.home() / ".local" / "share" / "voxy" / "learned_sites.json"
         self.learned_sites = self._load_learned_sites()
 
-        # ملف auto_save للجلسة الحالية (يُمسح محتواه مع بداية ونهاية كل سيشن)
-        self.auto_save_file = Path.home() / ".local" / "share" / "voxy" / "auto_save.txt"
-        self.clear_auto_save()
-
         self.atspi = None
         if ATSPI_AVAILABLE:
             try:
@@ -116,7 +171,7 @@ class LinuxExecutor:
                 print(f"[AT-SPI] Initialization failed: {error}")
 
         self.screen = None
-        if SCREEN_CONTROL_AVAILABLE:
+        if SCREEN_CONTROL_AVAILABLE and ScreenController is not None:
             try:
                 self.screen = ScreenController()
                 print("[Screen] OCR Screen controller initialized (Arabic & English).")
@@ -124,66 +179,12 @@ class LinuxExecutor:
                 print(f"[Screen] Initialization failed: {error}")
 
     # =========================================
-    # AUTO_SAVE SESSION MANAGEMENT
+    # COMPATIBILITY PLACEHOLDER (Session .txt auto-save removed)
     # =========================================
 
     def clear_auto_save(self):
-        """يمسح كل محتوى auto_save.txt عند بدء أو إغلاق السيشن."""
-        try:
-            self.auto_save_file.parent.mkdir(parents=True, exist_ok=True)
-            self.auto_save_file.write_text("", encoding="utf-8")
-        except OSError as error:
-            print(f"[auto_save] Clear error: {error}")
-
-    def _append_and_open_auto_save(self, folder_path: Path, items: list):
-        """يكتب اسم الفولدر والملفات بداخله بمسافات وتنسيق واضح في auto_save.txt ويفتحه."""
-        try:
-            self.auto_save_file.parent.mkdir(parents=True, exist_ok=True)
-            existing = ""
-            if self.auto_save_file.exists():
-                existing = self.auto_save_file.read_text(encoding="utf-8")
-
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            block_lines = []
-            if existing.strip():
-                block_lines.append("")
-                block_lines.append("=" * 65)
-                block_lines.append("")
-
-            block_lines.append(f"Folder Name : {folder_path.name}")
-            block_lines.append(f"Full Path   : {folder_path}")
-            block_lines.append(f"Listed At   : {timestamp}")
-            block_lines.append("-" * 65)
-
-            if not items:
-                block_lines.append("    (Folder is empty)")
-            else:
-                for item in items:
-                    kind = "[Folder]" if item.is_dir() else "[File]  "
-                    block_lines.append(f"    {kind}    {item.name}")
-
-            block_lines.append("")
-            new_content = existing + "\n".join(block_lines) + "\n"
-            self.auto_save_file.write_text(new_content, encoding="utf-8")
-
-            # فتح الملف تلقائياً في النوت باد / محرر النصوص
-            editor = (
-                which("gnome-text-editor")
-                or which("gedit")
-                or which("xed")
-                or which("mousepad")
-                or which("kate")
-                or which("xdg-open")
-            )
-            if editor:
-                subprocess.Popen(
-                    [editor, str(self.auto_save_file)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True
-                )
-        except OSError as error:
-            print(f"[auto_save] Write/Open error: {error}")
+        """Removed temporary session .txt auto-save list behavior."""
+        pass
 
     # =========================================
     # PENDING SELECTION & CONFIRMATION SYNC
@@ -254,7 +255,6 @@ class LinuxExecutor:
         if not clean_queries:
             return None
 
-        # 1. التحقق أولاً من الـ Aliases الشائعة على أوبونتو (مثل terminal -> gnome-terminal / ptyxis)
         for q in clean_queries:
             if q in self.APP_ALIASES:
                 for bin_candidate in self.APP_ALIASES[q]:
@@ -335,7 +335,7 @@ class LinuxExecutor:
     # LIVE SYSTEM DISCOVERY
     # =========================================
 
-    def _get_process_info_map(self):
+    def _get_process_info_map(self, include_self=False):
         my_pid = str(os.getpid())
         proc_map = {}
         res = self.run_command(["ps", "-eo", "pid=,comm=,args="], timeout=5)
@@ -346,13 +346,110 @@ class LinuxExecutor:
                     continue
                 pid, comm = parts[0], parts[1]
                 args = parts[2] if len(parts) > 2 else comm
-                if pid.isdigit() and pid != my_pid:
+                if pid.isdigit() and (include_self or pid != my_pid):
                     proc_map[pid] = {
                         "pid": pid,
                         "comm": comm.lower(),
                         "args": args.lower()
                     }
         return proc_map
+
+    def _get_active_window_id(self):
+        """Return the currently focused window ID in 0x00000000 hex format if available."""
+        if which("xdotool"):
+            res = self.run_command(["xdotool", "getactivewindow"], timeout=2)
+            if res and res.returncode == 0 and res.stdout.strip().isdigit():
+                return f"0x{int(res.stdout.strip()):08x}"
+        if which("xprop"):
+            res = self.run_command(["xprop", "-root", "_NET_ACTIVE_WINDOW"], timeout=2)
+            if res and res.returncode == 0:
+                m = re.search(r"0x[0-9a-fA-F]+", res.stdout)
+                if m and int(m.group(0), 16) != 0:
+                    return f"0x{int(m.group(0), 16):08x}"
+        return None
+
+    def _record_focus(self, win_id=None):
+        """Record a window ID in focus_history (skipping invalid/zero IDs)."""
+        wid = win_id or self._get_active_window_id()
+        if not wid:
+            return
+        try:
+            norm = f"0x{int(wid, 16):08x}"
+        except ValueError:
+            norm = str(wid)
+        if norm in self.focus_history:
+            self.focus_history.remove(norm)
+        self.focus_history.append(norm)
+        if len(self.focus_history) > 25:
+            self.focus_history = self.focus_history[-25:]
+
+    def _focus_window_id(self, win_id):
+        """Bring a specific window ID to focus."""
+        if not win_id:
+            return False
+        if which("wmctrl"):
+            res = self.run_command(["wmctrl", "-ia", str(win_id)], timeout=2)
+            if res and res.returncode == 0:
+                self._record_focus(win_id)
+                return True
+        if which("xdotool"):
+            try:
+                dec = str(int(str(win_id), 16))
+            except ValueError:
+                dec = str(win_id)
+            res = self.run_command(["xdotool", "windowactivate", "--sync", dec], timeout=2)
+            if res and res.returncode == 0:
+                self._record_focus(win_id)
+                return True
+        return False
+
+    def _restore_previous_focus(self, exclude_win_ids=None):
+        """Restore focus to the most recent still-open window in focus_history."""
+        exclude = set()
+        for w in (exclude_win_ids or []):
+            try:
+                exclude.add(f"0x{int(w, 16):08x}")
+            except (ValueError, TypeError):
+                exclude.add(str(w))
+
+        live = self.get_live_open_state()
+        live_ids = {}
+        for item in live:
+            try:
+                norm = f"0x{int(item['window_id'], 16):08x}"
+            except (ValueError, TypeError):
+                norm = str(item["window_id"])
+            live_ids[norm] = item["window_id"]
+
+        for wid in reversed(self.focus_history):
+            if wid in exclude:
+                continue
+            if wid in live_ids:
+                if self._focus_window_id(live_ids[wid]):
+                    return True
+        return False
+
+    def _sync_current_dir_context(self):
+        if self.understanding_engine and hasattr(self.understanding_engine, "conversation_context"):
+            self.understanding_engine.conversation_context["current_directory"] = str(self.current_directory)
+
+    def _set_current_directory(self, folder: Path, push_history=True):
+        ok, resolved, _ = self.security.validate_path_inside_home(folder, must_exist=True, allow_hidden=False)
+        if not ok or not resolved.is_dir():
+            return
+        if push_history and self.current_directory and self.current_directory != resolved:
+            if not self.dir_history or self.dir_history[-1] != self.current_directory:
+                self.dir_history.append(self.current_directory)
+                if len(self.dir_history) > 30:
+                    self.dir_history = self.dir_history[-30:]
+        self.current_directory = resolved
+        self.last_context_kind = "folder"
+        self._sync_current_dir_context()
+
+    def _push_undo(self, entry: dict):
+        self.undo_stack.append(entry)
+        if len(self.undo_stack) > 25:
+            self.undo_stack = self.undo_stack[-25:]
 
     def get_live_open_state(self):
         proc_map = self._get_process_info_map()
@@ -380,27 +477,6 @@ class LinuxExecutor:
                         "args": p_info.get("args", "")
                     })
                     seen_win_ids.add(win_id)
-
-        if which("xdotool"):
-            res = self.run_command(["xdotool", "search", "--onlyvisible", "--name", ".*"], timeout=5)
-            if res and res.returncode == 0:
-                for win_id in res.stdout.splitlines():
-                    win_id = win_id.strip()
-                    if not win_id or win_id in seen_win_ids:
-                        continue
-                    pid_res = self.run_command(["xdotool", "getwindowpid", win_id], timeout=2)
-                    name_res = self.run_command(["xdotool", "getwindowname", win_id], timeout=2)
-                    pid = pid_res.stdout.strip() if pid_res and pid_res.returncode == 0 else ""
-                    title = name_res.stdout.strip() if name_res and name_res.returncode == 0 else ""
-                    p_info = proc_map.get(pid, {})
-                    open_items.append({
-                        "window_id": win_id,
-                        "pid": pid,
-                        "wm_class": "",
-                        "title": title,
-                        "comm": p_info.get("comm", ""),
-                        "args": p_info.get("args", "")
-                    })
 
         return open_items
 
@@ -461,28 +537,48 @@ class LinuxExecutor:
 
         return matched_windows, list(matched_pids)
 
-    def _wait_until_new_window_or_app_opens(self, query_names, before_win_ids, timeout=8.0):
+    def _wait_until_new_window_or_app_opens(self, query_names, before_win_ids, timeout=6.0):
         start = time.time()
         while time.time() - start < timeout:
             live_now = self.get_live_open_state()
             new_wins = [w for w in live_now if w["window_id"] not in before_win_ids]
             if new_wins:
+                self._focus_window_id(new_wins[-1]["window_id"])
                 return True
 
             matched_wins, matched_pids = self._match_live_targets(query_names)
             if matched_wins:
+                self._focus_window_id(matched_wins[-1]["window_id"])
                 return True
-            if matched_pids and (time.time() - start) >= 1.2:
+            if matched_pids and (time.time() - start) >= 1.0:
                 return True
 
-            time.sleep(0.25)
+            time.sleep(0.15)
 
         _, matched_pids = self._match_live_targets(query_names)
         return bool(matched_pids)
 
     # =========================================
-    # AT-SPI & SCREEN CONTROL (FAST OCR: ARABIC & ENGLISH) CLICK & TYPE HELPERS
+    # PYAUTOGUI & OCR CLICK & TYPE HELPERS
     # =========================================
+
+    def _click_with_pyautogui(self, x, y, button="left", double=False):
+        """نقر مباشر باستخدام pyautogui أولاً ثم الرجوع إلى click_xy."""
+        btn = str(button or "left").lower()
+        if PYAUTOGUI_AVAILABLE:
+            try:
+                px, py = float(x), float(y)
+                pyautogui.moveTo(px, py, duration=0.15)
+                time.sleep(0.05)
+                pyautogui.click(x=px, y=py, clicks=(2 if double else 1), interval=0.08, button=btn)
+                return True, f"Clicked at ({int(px)}, {int(py)}) via pyautogui."
+            except Exception as err:
+                print(f"[pyautogui] Click error: {err}")
+
+        if SCREEN_CONTROL_AVAILABLE:
+            return click_xy(x, y, button=btn, double=double)
+
+        return False, "pyautogui is not available."
 
     def _normalize_atspi_result(self, result, operation):
         if isinstance(result, dict):
@@ -529,10 +625,6 @@ class LinuxExecutor:
         return True, json.dumps(elements, ensure_ascii=False)
 
     def _extract_ordinal_index(self, text):
-        """
-        يستخرج رقم الترتيب (1-based) من أي وصف ترتيبي عام (أول، تاني، تالت، رابع، خامس، سادس، سابع، تامن، تاسع، عاشر،
-        أو 1st, 2nd, 3rd, ..., 10th، أو رقم صريح) لأي لينك أو نتيجة أو عنصر.
-        """
         if isinstance(text, int):
             return text if text >= 1 else None
 
@@ -544,14 +636,12 @@ class LinuxExecutor:
             val = int(norm)
             return val if val >= 1 else None
 
-        # يجب أن يشير لرابط أو نتيجة بحث أو عنصر مرقم
         if not re.search(
             r"\b(link|links|result|results|item|one|لينك|اللينك|رابط|الرابط|نتيجة|نتيجه|النتيجة|النتيجه|واحد)\b",
             norm
         ):
             return None
 
-        # استخراج أي رقم صريح في الجملة (مثل "لينك 4" أو "result 7" أو "3rd link")
         num_match = re.search(r"\b(\d+)(?:st|nd|rd|th)?\b", norm)
         if num_match:
             val = int(num_match.group(1))
@@ -577,13 +667,7 @@ class LinuxExecutor:
 
     def click_element(self, data, bypass_confirm=False):
         """
-        Click something on the screen. Order of attempts:
-        1. "here"            -> click where the mouse pointer is.
-        2. explicit x and y  -> click those coordinates.
-        3. AT-SPI by name    -> the accessibility tree.
-        4. OCR by name       -> read the screen with Tesseract (eng+ara) and click the words.
-        5. Smart fallback    -> if not found literally on screen and it's an ordinal link/result
-                                (1st, 2nd, 3rd, ..., 10th), open that search result via OCR/URL.
+        ينفذ النقر مباشرة بدون طلب permission أو تأكيد إضافي، بالاعتماد على pyautogui.
         """
         if not isinstance(data, dict):
             return False, "Invalid click data."
@@ -599,72 +683,47 @@ class LinuxExecutor:
         button = "right" if "right" in click_kind else "left"
         double = "double" in click_kind
 
-        # 1) "click here"
-        if not element_name or (SCREEN_CONTROL_AVAILABLE and is_here(element_name)):
-            x = data.get("x")
-            y = data.get("y")
-            if x is None or y is None:
-                if not self.screen:
-                    return False, "Screen control is not available."
-                return self.screen.click_here(button, double)
-
-        # Dangerous labels -> Universal Voice Confirmation (no blocking mouse dialog!)
-        if (
-            not bypass_confirm
-            and element_name
-            and SCREEN_CONTROL_AVAILABLE
-            and is_dangerous(element_name)
-        ):
-            payload = {"kind": "click", "data": dict(data)}
-            return self._request_voice_confirmation(
-                f"هل أنت متأكد أنك تريد الضغط على '{element_name}'؟ (قولي موافقة أو إلغاء)",
-                payload
-            )
-
-        # 2) Explicit coordinates
+        # 1) النقر في المكان الحالي أو بإحداثيات صريحة
         x = data.get("x")
         y = data.get("y")
+        if not element_name or is_here(element_name):
+            if x is None or y is None:
+                if PYAUTOGUI_AVAILABLE:
+                    try:
+                        pos = pyautogui.position()
+                        return self._click_with_pyautogui(pos.x, pos.y, button=button, double=double)
+                    except Exception as error:
+                        return False, str(error)
+                if self.screen:
+                    return self.screen.click_here(button, double)
+                return False, "pyautogui is not available."
+
         if x is not None and y is not None:
             try:
-                px, py = int(x), int(y)
+                px, py = float(x), float(y)
             except (TypeError, ValueError):
                 return False, "Invalid coordinates."
+            return self._click_with_pyautogui(px, py, button=button, double=double)
 
-            if self.screen:
-                from screen_control import click_xy
-                return click_xy(px, py, button=button, double=double)
-
-            if not which("xdotool"):
-                return False, "xdotool is not installed."
-
-            result = self.run_command([
-                "xdotool", "mousemove", str(px), str(py), "click", "1"
-            ])
-            if result and result.returncode == 0:
-                return True, "Clicked coordinates."
-            return False, "Coordinate click failed."
-
-        # 3) AT-SPI (plain left click only)
+        # 2) AT-SPI للعناصر المتاحة في شجرة الواجهة
         if element_name and self.atspi and button == "left" and not double:
             try:
                 result = self.atspi.click(str(element_name))
                 success, message = self._normalize_atspi_result(result, "click")
                 if success:
                     return True, message
-                print(f"[AT-SPI] Click failed: {message}")
             except Exception as error:
                 print(f"[AT-SPI] Click error: {error}")
 
-        # 4) Fast OCR (reads screen in Arabic & English, finds element box, moves mouse & clicks)
+        # 3) البحث بالـ OCR ثم النقر مباشرة عبر pyautogui بدون سؤال تأكيد
         if element_name and self.screen:
             cleaned = strip_ui_words(element_name)
             try:
                 matches, _ = self.screen.find_text(cleaned)
-                from screen_control import pick_match, click_xy
+                from screen_control import pick_match
                 match, reason = pick_match(matches)
 
                 if reason == "not_found":
-                    # Smart Fallback: لو الكلمة مش مكتوبة حرفياً على الشاشة وكانت وصف ترتيبي (أول/تاني/تالت... لينك)
                     ord_idx = self._extract_ordinal_index(element_name)
                     if ord_idx is not None:
                         return self.select_search_result(selection=ord_idx)
@@ -676,71 +735,78 @@ class LinuxExecutor:
                         "Please say a longer or more specific name."
                     )
 
-                if not match["whole_line"] and not bypass_confirm:
-                    payload = {
-                        "kind": "click_xy",
-                        "x": match["x"] / self.screen.scale,
-                        "y": match["y"] / self.screen.scale,
-                        "button": button,
-                        "double": double,
-                        "label": match["text"],
-                    }
-                    return self._request_voice_confirmation(
-                        f"هل تقصدين الضغط على '{match['text']}' (جزء من '{match['line_text']}')؟ قولي موافقة أو إلغاء.",
-                        payload
-                    )
-
-                ok, message = click_xy(
-                    match["x"] / self.screen.scale,
-                    match["y"] / self.screen.scale,
+                target_x = match["x"] / self.screen.scale
+                target_y = match["y"] / self.screen.scale
+                ok, message = self._click_with_pyautogui(
+                    target_x,
+                    target_y,
                     button=button,
                     double=double
                 )
                 if not ok:
                     return False, message
-                return True, f"Clicked '{match['text']}' (found by OCR)."
+                return True, f"Clicked '{match['text']}' ({message})."
             except Exception as error:
                 return False, str(error)
 
-        if not self.atspi:
-            return False, "AT-SPI and screen control are unavailable."
+        return False, f"Could not click '{element_name}'."
 
-        return False, (
-            f"Could not click '{element_name}'. "
-            "The element may not be accessible or may not support clicking."
-        )
+    def _copy_to_clipboard(self, text_str: str) -> bool:
+        """Copy Unicode text to the system clipboard using wl-copy, xclip, xsel, or tkinter."""
+        for cmd in (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ):
+            if which(cmd[0]):
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=text_str,
+                        text=True,
+                        capture_output=True,
+                        timeout=3
+                    )
+                    if proc.returncode == 0:
+                        return True
+                except Exception:
+                    pass
+        try:
+            import tkinter as tk
+            root = tk._default_root
+            if root is not None:
+                root.clipboard_clear()
+                root.clipboard_append(text_str)
+                root.update_idletasks()
+                return True
+        except Exception:
+            pass
+        return False
 
     def _type_raw_text(self, text):
-        """Types text into whatever element is currently focused (Wayland & X11)."""
+        """يكتب النص في العنصر النشط حالياً باستخدام pyautogui أو الحافظة."""
         text_str = str(text)
-        sess = session_type()
+        if PYAUTOGUI_AVAILABLE:
+            try:
+                needs_unicode_paste = bool(re.search(r"[^\x20-\x7E\n\t]", text_str))
+                if needs_unicode_paste or len(text_str) > 24:
+                    if self._copy_to_clipboard(text_str):
+                        time.sleep(0.04)
+                        pyautogui.hotkey("ctrl", "v")
+                        return True, "Text pasted via clipboard."
+                pyautogui.write(text_str, interval=0.015)
+                return True, "Text typed via pyautogui."
+            except Exception as err:
+                print(f"[pyautogui] Type error: {err}")
 
-        if sess == "wayland":
-            if which("wtype"):
-                res = self.run_command(["wtype", "--", text_str], timeout=20)
-                if res and res.returncode == 0:
-                    return True, "Text typed into the focused element."
-            if which("ydotool"):
-                res = self.run_command(["ydotool", "type", "--", text_str], timeout=20)
-                if res and res.returncode == 0:
-                    return True, "Text typed into the focused element."
-
-        if which("xdotool"):
-            result = self.run_command([
-                "xdotool", "type", "--clearmodifiers", "--delay", "2", "--", text_str
-            ], timeout=20)
-            if result and result.returncode == 0:
+        if which("wtype") and session_type() == "wayland":
+            res = self.run_command(["wtype", "--", text_str], timeout=20)
+            if res and res.returncode == 0:
                 return True, "Text typed into the focused element."
 
-        return False, "Typing failed on Wayland/X11."
+        return False, "Typing failed."
 
     def type_text(self, text, element_name=None):
-        """
-        Full voice typing:
-        1. If element_name is given -> try AT-SPI editable text first.
-        2. Fallback -> click the element by name (AT-SPI or OCR) to focus it, then type.
-        3. If no element_name -> type directly into focused element.
-        """
         if text is None:
             return False, "No text provided."
 
@@ -767,7 +833,7 @@ class LinuxExecutor:
         return self._type_raw_text(text)
 
     # =========================================
-    # ADAPTIVE SELF-LEARNING WEBSITE RESOLUTION (NO COUNT, SAVES LOGIN URL)
+    # ADAPTIVE SELF-LEARNING WEBSITE RESOLUTION
     # =========================================
 
     def _load_learned_sites(self):
@@ -796,7 +862,6 @@ class LinuxExecutor:
             pass
 
     def _read_active_firefox_url_for_domain(self, domain_hint):
-        """يقرأ روابط التابات المفتوحة في Firefox لحفظ لينك الـ Login الفعلي تلقائياً."""
         try:
             import lz4.block
         except ImportError:
@@ -830,7 +895,6 @@ class LinuxExecutor:
         return None
 
     def _read_current_firefox_search_query(self):
-        """يقرأ نص البحث (q= أو search_query=) من تبويب Firefox المفتوح حالياً."""
         try:
             import lz4.block
         except ImportError:
@@ -922,7 +986,6 @@ class LinuxExecutor:
         if not lookup_keys:
             return None, "Website name is missing."
 
-        # 1. التحقق من جلسة Firefox المفتوحة لتحديث وحفظ رابط الـ Login الفعلي إن وُجد
         for k in lookup_keys:
             live_ff_url = self._read_active_firefox_url_for_domain(k)
             if live_ff_url and "google.com/search" not in live_ff_url:
@@ -931,13 +994,11 @@ class LinuxExecutor:
                 self._save_learned_sites()
                 return live_ff_url, "learned_login_url"
 
-        # 2. إذا كان رابطاً صريحاً
         if raw_key.startswith(("https://", "http://")):
             self.learned_sites[raw_key] = {"url": raw_key}
             self._save_learned_sites()
             return raw_key, "explicit_url"
 
-        # 3. البحث في الروابط المحفوظة مسبقاً (يعمل بالعربي والإنجليزي بدون عدّاد)
         for k in lookup_keys:
             entry = self.learned_sites.get(k)
             if entry and entry.get("url"):
@@ -946,7 +1007,6 @@ class LinuxExecutor:
                 self._save_learned_sites()
                 return entry["url"], "learned_direct_url"
 
-        # 4. اكتشاف الرابط المباشر وتخزينه للمرات القادمة
         candidate_slug = phonetic_key or raw_key
         resolved_url = None
 
@@ -1010,14 +1070,13 @@ class LinuxExecutor:
             return False, f"Could not open Firefox tabs: {error}"
 
     # =========================================
-    # MAIN EXECUTION (SECURITY + PARALLEL + SMART BATCHING)
+    # MAIN EXECUTION
     # =========================================
 
     def execute_actions(self, command_data, confirm_callback=None, speak_feedback=False):
         if not isinstance(command_data, dict):
             return {"success": False, "message": "Invalid command data.", "results": []}
 
-        # فحص الأمان الشامل قبل تنفيذ أي أمر
         allowed, sec_message = self.security.validate_actions(command_data)
         if not allowed:
             output = {
@@ -1037,11 +1096,20 @@ class LinuxExecutor:
         if not valid_actions:
             return {"success": False, "message": "No valid actions.", "results": []}
 
+        top_lang = command_data.get("detected_language")
+        for a in valid_actions:
+            if top_lang and "_detected_language" not in a:
+                a["_detected_language"] = top_lang
+
         has_dependency = len(valid_actions) > 1 and any(
             a.get("intent") in (
-                "create_structure", "move_item", "delete_item", "rename_item",
-                "click", "click_element", "type_text", "type_into_element", "scroll",
-                "confirm_action"
+                "open_application", "switch_application", "open_local_file",
+                "create_structure", "scaffold_folder", "move_item", "copy_item",
+                "delete_item", "trash_item", "restore_item", "rename_item",
+                "edit_text_file", "annotate_pdf", "zip_items", "unzip_archive",
+                "organize_folder", "pin_folder", "click", "click_element",
+                "type_text", "type_into_element", "press_key", "scroll",
+                "confirm_action", "undo_last_action"
             )
             for a in valid_actions
         )
@@ -1069,7 +1137,6 @@ class LinuxExecutor:
                 self._speak_outcome(output, command_data)
             return output
 
-        # Several deletions in one request: collect them all, then ask ONE confirmation.
         delete_actions = [a for a in actions_to_run if a.get("intent") == "delete_item"]
         if len(delete_actions) >= 2:
             other_run = [a for a in actions_to_run if a.get("intent") != "delete_item"]
@@ -1132,7 +1199,6 @@ class LinuxExecutor:
         return output
 
     def _speak_outcome(self, outcome, command_data):
-        """Optional direct voice announcement when running outside the GUI."""
         context = str(
             command_data.get("target")
             or command_data.get("query")
@@ -1141,10 +1207,19 @@ class LinuxExecutor:
         )
         if outcome.get("needs_confirmation") or outcome.get("needs_clarification"):
             speak_clarification(outcome.get("message"), context=context)
-        elif outcome.get("success"):
-            speak_success(context=context)
+        elif not outcome.get("success"):
+            speak_error(text=outcome.get("message"), context=context)
         else:
-            speak_error(context=context)
+            # Keep voice feedback concise: speak on direct queries, silent on routine actions
+            results = outcome.get("results") or []
+            query_intents = {
+                "conversational_response", "get_time", "get_date",
+                "get_temperature", "get_running_status", "get_metadata",
+                "find_duplicates", "search_files",
+            }
+            if any(r.get("intent") in query_intents for r in results):
+                msg = next((r.get("message") for r in results if r.get("message")), None)
+                speak_success(text=msg, context=context)
 
     def execute_one(self, data, confirm_callback=None):
         intent = str(data.get("intent", "unknown")).lower()
@@ -1153,6 +1228,7 @@ class LinuxExecutor:
         action = str(data.get("action") or "").lower()
         phonetic = data.get("english_phonetic")
         symbol_variant = data.get("symbol_variant")
+        lang = data.get("_detected_language") or "en"
 
         handlers = {
             "open_application":
@@ -1164,6 +1240,9 @@ class LinuxExecutor:
 
             "close_application":
                 lambda: self.close_application(target, english_phonetic=phonetic),
+
+            "switch_application":
+                lambda: self.switch_application(target, english_phonetic=phonetic),
 
             "open_website":
                 lambda: self.open_website(
@@ -1229,6 +1308,9 @@ class LinuxExecutor:
                     data.get("element_name") or data.get("element") or target
                 ),
 
+            "press_key":
+                lambda: self.press_key(data.get("key") or action or target),
+
             "list_ui_elements":
                 lambda: self.list_ui_elements_result(),
 
@@ -1236,19 +1318,19 @@ class LinuxExecutor:
                 lambda: self.scroll(action, data.get("amount", 4)),
 
             "go_back":
-                lambda: self.browser_key("Alt+Left"),
+                lambda: self.go_back(),
 
             "go_forward":
                 lambda: self.browser_key("Alt+Right"),
 
             "go_home":
-                lambda: self.browser_key("Alt+Home"),
+                lambda: self.go_home_folder() if self.last_context_kind == "folder" else self.browser_key("Alt+Home"),
 
             "increase_volume":
-                lambda: self.change_volume("up", data.get("amount", 5)),
+                lambda: self.change_volume("up", data.get("amount", 10)),
 
             "decrease_volume":
-                lambda: self.change_volume("down", data.get("amount", 5)),
+                lambda: self.change_volume("down", data.get("amount", 10)),
 
             "set_volume":
                 lambda: self.set_volume(data.get("value", 50)),
@@ -1273,15 +1355,49 @@ class LinuxExecutor:
                     data.get("file_name") or data.get("folder_name") or target,
                     confirm_callback,
                     english_phonetic=phonetic,
+                    symbol_variant=symbol_variant,
+                    permanent=bool(data.get("permanent", False))
+                ),
+
+            "trash_item":
+                lambda: self.delete_item(
+                    data.get("file_name") or data.get("folder_name") or target,
+                    confirm_callback,
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant,
+                    permanent=False
+                ),
+
+            "restore_item":
+                lambda: self.restore_item(
+                    data.get("file_name") or data.get("folder_name") or target,
+                    destination_path=data.get("destination_path"),
+                    english_phonetic=phonetic,
                     symbol_variant=symbol_variant
                 ),
+
+            "list_trash":
+                lambda: self.list_trash(),
+
+            "empty_trash":
+                lambda: self.empty_trash(),
 
             "move_item":
                 lambda: self.move_item(
                     data.get("source_path") or target,
                     data.get("destination_path"),
                     english_phonetic=phonetic,
-                    symbol_variant=symbol_variant
+                    symbol_variant=symbol_variant,
+                    parent_folder=data.get("parent_folder")
+                ),
+
+            "copy_item":
+                lambda: self.copy_item(
+                    data.get("source_path") or target,
+                    data.get("destination_path"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant,
+                    parent_folder=data.get("parent_folder")
                 ),
 
             "rename_item":
@@ -1292,11 +1408,112 @@ class LinuxExecutor:
                     symbol_variant=symbol_variant
                 ),
 
+            "get_metadata":
+                lambda: self.get_metadata(
+                    data.get("file_name") or data.get("folder_name") or target,
+                    parent_folder=data.get("parent_folder"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant
+                ),
+
+            "edit_text_file":
+                lambda: self.edit_text_file(
+                    data.get("file_name") or data.get("source_path") or target,
+                    content=data.get("content") if data.get("content") is not None else data.get("text"),
+                    action=action or "append",
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant
+                ),
+
+            "annotate_pdf":
+                lambda: self.annotate_pdf(
+                    target=data.get("file_name") or target,
+                    action=action or "open",
+                    color=data.get("color"),
+                    mode=data.get("mode"),
+                    destination_path=data.get("destination_path"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant
+                ),
+
+            "undo_last_action":
+                lambda: self.undo_last_action(),
+
+            "get_running_status":
+                lambda: self.get_running_status(lang=lang),
+
+            "get_time":
+                lambda: self.get_time(lang=lang),
+
+            "get_date":
+                lambda: self.get_date(lang=lang),
+
+            "get_temperature":
+                lambda: self.get_temperature(query=target or query, lang=lang),
+
+            "search_files":
+                lambda: self.search_files(
+                    query=data.get("query") or target,
+                    extension=data.get("extension"),
+                    recency=data.get("recency"),
+                    parent_folder=data.get("parent_folder"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant
+                ),
+
+            "zip_items":
+                lambda: self.zip_items(
+                    source_path=data.get("source_path") or target,
+                    destination_path=data.get("destination_path") or data.get("new_name"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant,
+                    parent_folder=data.get("parent_folder")
+                ),
+
+            "unzip_archive":
+                lambda: self.unzip_archive(
+                    source_path=data.get("source_path") or data.get("file_name") or target,
+                    destination_path=data.get("destination_path"),
+                    english_phonetic=phonetic,
+                    symbol_variant=symbol_variant,
+                    parent_folder=data.get("parent_folder")
+                ),
+
+            "scaffold_folder":
+                lambda: self.scaffold_folder(
+                    folder_name=data.get("folder_name") or target,
+                    subfolders=data.get("subfolders"),
+                    parent_target=target if data.get("folder_name") else data.get("parent_folder"),
+                    preset=data.get("preset"),
+                    english_phonetic=phonetic
+                ),
+
+            "organize_folder":
+                lambda: self.organize_folder(
+                    target=target or data.get("parent_folder"),
+                    extension=data.get("extension"),
+                    english_phonetic=phonetic
+                ),
+
+            "pin_folder":
+                lambda: self.pin_folder(
+                    action=action or "pin",
+                    target=target,
+                    bookmark_name=data.get("bookmark_name") or data.get("new_name"),
+                    english_phonetic=phonetic
+                ),
+
+            "find_duplicates":
+                lambda: self.find_duplicates(
+                    target=target or data.get("parent_folder"),
+                    english_phonetic=phonetic
+                ),
+
             "confirm_action":
                 lambda: self.confirm_pending_action(action),
 
             "conversational_response":
-                lambda: (True, data.get("response_text", "Okay."))
+                lambda: (True, data.get("response_text") or "How can I help?")
         }
 
         handler = handlers.get(intent)
@@ -1348,7 +1565,61 @@ class LinuxExecutor:
         kind = payload.get("kind")
 
         if kind == "delete":
-            return self._perform_actual_delete(Path(payload["path"]))
+            return self._perform_actual_delete(Path(payload["path"]), permanent=bool(payload.get("permanent", False)))
+
+        if kind == "permanent_delete":
+            return self._perform_actual_delete(Path(payload["path"]), permanent=True)
+
+        if kind == "overwrite_create":
+            return self._write_file_confirmed(
+                Path(payload["path"]),
+                payload.get("content", ""),
+                overwrite=True
+            )
+
+        if kind == "overwrite_copy":
+            return self._perform_copy(
+                Path(payload["src"]),
+                Path(payload["dst"]),
+                overwrite=True
+            )
+
+        if kind == "overwrite_move":
+            return self._perform_move(
+                Path(payload["src"]),
+                Path(payload["dst"]),
+                overwrite=True
+            )
+
+        if kind == "overwrite_edit":
+            return self._perform_text_edit(
+                Path(payload["path"]),
+                payload.get("content", ""),
+                mode="replace"
+            )
+
+        if kind == "overwrite_restore":
+            return self._perform_restore_entry(
+                payload["entry"],
+                Path(payload["dst"]),
+                overwrite=True
+            )
+
+        if kind == "overwrite_pdf_save":
+            return self._send_pdf_command("save", output_path=payload["dst"])
+
+        if kind == "overwrite_zip":
+            return self._perform_zip(
+                Path(payload["src"]),
+                Path(payload["dst"]),
+                overwrite=True
+            )
+
+        if kind == "empty_trash":
+            return self._perform_empty_trash()
+
+        if kind == "trash_duplicates":
+            return self._perform_trash_duplicates(payload.get("paths", []))
 
         if kind == "close_app":
             return self.close_application(
@@ -1360,7 +1631,7 @@ class LinuxExecutor:
         if kind == "delete_many":
             done, failed = [], []
             for raw in payload.get("paths", []):
-                ok, msg = self._perform_actual_delete(Path(raw))
+                ok, msg = self._perform_actual_delete(Path(raw), permanent=bool(payload.get("permanent", False)))
                 (done if ok else failed).append(msg)
             if failed:
                 return False, "\n".join(done + failed)
@@ -1370,18 +1641,12 @@ class LinuxExecutor:
             return self.click_element(payload["data"], bypass_confirm=True)
 
         if kind == "click_xy":
-            if not self.screen:
-                return False, "Screen control is not available."
-            from screen_control import click_xy
-            ok, msg = click_xy(
+            return self._click_with_pyautogui(
                 payload["x"],
                 payload["y"],
                 button=payload.get("button", "left"),
                 double=payload.get("double", False)
             )
-            if ok:
-                return True, f"Clicked '{payload.get('label', 'element')}'."
-            return False, msg
 
         return False, "Unknown pending confirmation payload."
 
@@ -1394,11 +1659,10 @@ class LinuxExecutor:
             return False, "Application or website name is missing."
 
         candidates = self._ordered_candidates(name, english_phonetic)
-
-        # 1. البحث أولاً في التطبيقات المثبتة على الجهاز
         launch_cmd = self._find_installed_desktop_app(candidates)
 
         if launch_cmd:
+            self._record_focus()
             bin_name = os.path.basename(launch_cmd[0])
             if bin_name == "ptyxis" and "--new-window" not in launch_cmd:
                 launch_cmd.append("--new-window")
@@ -1415,16 +1679,21 @@ class LinuxExecutor:
                 opened = self._wait_until_new_window_or_app_opens(
                     candidates + [bin_name],
                     before_ids,
-                    timeout=8.0
+                    timeout=6.0
                 )
                 if opened or proc.poll() == 0:
+                    self.last_context_kind = "app"
                     return True, f"Opened {name}."
                 return False, f"Launched {name}, but its window did not appear in time."
             except OSError as error:
                 return False, f"Could not launch {name}: {error}"
 
-        # 2. البحث في الملفات والفولدرات المحلية
-        matched_paths = self._search_with_literal_and_symbol_logic(
+        # Also check pinned folders if spoken name is a bookmark
+        pinned = self._resolve_pinned_folder(name)
+        if pinned is not None:
+            return self._open_path_with_xdg(pinned)
+
+        matched_paths = self._scoped_search(
             target=name,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
@@ -1436,18 +1705,16 @@ class LinuxExecutor:
             self._sync_pending_candidates(matched_paths[:30], operation="open")
             return self._format_disambiguation_prompt(name, self.last_search_candidates, "أفتح")
 
-        # 3. أخيراً: يبحث في Firefox فقط إذا لم يكن موجوداً على الجهاز
         return self.open_website(name, english_phonetic=english_phonetic)
 
     @staticmethod
     def _has_unsaved_draft(win) -> bool:
-        """GNOME Text Editor keeps unsaved documents as files in its drafts folder."""
         cls = (win.get("wm_class") or "").casefold()
         comm = (win.get("comm") or "").casefold()
         args = (win.get("args") or "").casefold()
         if (
             "texteditor" not in cls
-            and "text-edit" not in comm          # ps truncates comm to 15 chars
+            and "text-edit" not in comm
             and "gnome-text-editor" not in args
             and "org.gnome.texteditor" not in args
         ):
@@ -1466,32 +1733,73 @@ class LinuxExecutor:
 
     @staticmethod
     def _title_looks_unsaved(title: str) -> bool:
-        """Heuristic: many apps mark unsaved documents in the window title."""
         t = (title or "").strip()
         if not t:
             return False
-        if re.match(r"^[\*\u25cf\u25e6]", t):                    # *Untitled / ● file
+        if re.match(r"^[\*\u25cf\u25e6]", t):
             return True
-        if re.search(r"[\*\u25cf\u25e6]\s*(?:[-\u2013\u2014]|$)", t):  # file.txt* - App
+        if re.search(r"[\*\u25cf\u25e6]\s*(?:[-\u2013\u2014]|$)", t):
             return True
         return bool(re.search(r"\((?:modified)\)|\[(?:modified)\]|unsaved", t, re.I))
 
+    def _pick_target_window(self, matched_windows):
+        """Select ONLY the active/focused window or most recently focused matching window."""
+        if not matched_windows:
+            return None
+        active_id = self._get_active_window_id()
+        if active_id:
+            for w in matched_windows:
+                try:
+                    if f"0x{int(w['window_id'], 16):08x}" == active_id:
+                        return w
+                except (ValueError, TypeError):
+                    if w["window_id"] == active_id:
+                        return w
+        for wid in reversed(self.focus_history):
+            for w in matched_windows:
+                try:
+                    if f"0x{int(w['window_id'], 16):08x}" == wid:
+                        return w
+                except (ValueError, TypeError):
+                    if w["window_id"] == wid:
+                        return w
+        return matched_windows[-1]
+
     def close_application(self, name, english_phonetic=None, bypass_confirm=False):
+        """
+        Close Voxy genuinely, or close ONLY the active/focused window or browser tab
+        matching target and restore previous window focus via focus_history.
+        """
         if not name:
             return False, "Application or folder name is missing."
 
         candidates = self._ordered_candidates(name, english_phonetic)
-        matched_windows, matched_pids = self._match_live_targets(candidates)
+        is_voxy = any(k in self.normalize_name(c) for c in candidates for k in ("voxy", "فوكسي", "فوكس"))
 
+        if is_voxy:
+            if callable(self.on_exit_voxy):
+                try:
+                    self.on_exit_voxy()
+                except Exception:
+                    pass
+            else:
+                import threading
+                threading.Timer(0.25, lambda: os._exit(0)).start()
+            return True, "Closing Voxy. Goodbye!"
+
+        matched_windows, matched_pids = self._match_live_targets(candidates)
         if not matched_windows and not matched_pids:
             return False, f"Could not find any open window, folder, or application matching '{name}'."
 
+        target_win = self._pick_target_window(matched_windows)
+
         if not bypass_confirm:
+            check_wins = [target_win] if target_win else []
             has_unsaved = any(
                 self._title_looks_unsaved(win.get("title") or "") or self._has_unsaved_draft(win)
-                for win in matched_windows
+                for win in check_wins
             )
-            if not has_unsaved and matched_pids:
+            if not has_unsaved and not check_wins and matched_pids:
                 proc_map = self._get_process_info_map()
                 for pid in matched_pids:
                     info = proc_map.get(pid, {})
@@ -1506,30 +1814,220 @@ class LinuxExecutor:
                     {"kind": "close_app", "name": name, "english_phonetic": english_phonetic}
                 )
 
-        if matched_windows:
-            for win in matched_windows:
-                win_id = win["window_id"]
-                if which("wmctrl"):
-                    self.run_command(["wmctrl", "-ic", win_id])
-                elif which("xdotool"):
-                    self.run_command(["xdotool", "windowclose", win_id])
+        if target_win:
+            win_id = target_win["window_id"]
+            wm_class = (target_win.get("wm_class") or "").lower()
+            comm = (target_win.get("comm") or "").lower()
+            is_browser = any(b in wm_class or b in comm for b in ("firefox", "chrome", "chromium", "brave"))
+            is_browser_app_name = any(
+                b in self.normalize_name(c)
+                for c in candidates
+                for b in ("firefox", "chrome", "chromium", "brave", "browser", "المتصفح", "فايرفوكس", "كروم")
+            )
 
-            time.sleep(0.8)
-            still_open_wins, _ = self._match_live_targets(candidates)
-            if not still_open_wins:
+            # Closing a website/tab inside a browser: close ONLY that tab/window, never kill all Firefox
+            if is_browser and not is_browser_app_name and PYAUTOGUI_AVAILABLE:
+                self._focus_window_id(win_id)
+                time.sleep(0.12)
+                pyautogui.hotkey("ctrl", "w")
+                time.sleep(0.25)
+                self._restore_previous_focus(exclude_win_ids={win_id})
                 return True, f"Closed {name}."
 
-        _, remaining_pids = self._match_live_targets(candidates)
-        if remaining_pids:
-            for pid in remaining_pids:
-                self.run_command(["kill", "-TERM", pid])
-            time.sleep(0.6)
+            if which("wmctrl"):
+                self.run_command(["wmctrl", "-ic", win_id], timeout=3)
+            elif which("xdotool"):
+                try:
+                    self.run_command(["xdotool", "windowclose", str(int(win_id, 16))], timeout=3)
+                except ValueError:
+                    pass
+
+            try:
+                norm_wid = f"0x{int(win_id, 16):08x}"
+                self.focus_history = [w for w in self.focus_history if w != norm_wid]
+            except ValueError:
+                pass
+
+            time.sleep(0.35)
+            self._restore_previous_focus(exclude_win_ids={win_id})
+            return True, f"Closed {name}."
+
+        # Only terminate PID if there were no GUI windows at all (headless process)
+        if matched_pids:
+            self.run_command(["kill", "-TERM", matched_pids[0]])
+            time.sleep(0.3)
 
         return True, f"Closed {name}."
 
+    def switch_application(self, target, english_phonetic=None):
+        """Focus any open application/window or return to the previous window in focus_history."""
+        norm = self.normalize_name(target)
+        if not norm or norm in ("previous", "back", "last", "السابق", "اللي قبله", "اللي قبلها"):
+            current = self._get_active_window_id()
+            if self._restore_previous_focus(exclude_win_ids={current} if current else None):
+                return True, "Switched back to previous window."
+            return False, "No previous window in focus history."
+
+        candidates = self._ordered_candidates(target, english_phonetic)
+        matched_windows, _ = self._match_live_targets(candidates)
+        if not matched_windows:
+            return False, f"Could not find an open window matching '{target}'."
+
+        self._record_focus()
+        chosen = matched_windows[-1]
+        if self._focus_window_id(chosen["window_id"]):
+            return True, f"Switched to {chosen.get('title') or target}."
+        return False, f"Could not focus '{target}'."
+
+    def press_key(self, key_spec):
+        """Send a safe keyboard key or shortcut to the currently focused application."""
+        if not PYAUTOGUI_AVAILABLE:
+            return False, "pyautogui is not available."
+        raw = str(key_spec or "").strip().lower()
+        if not raw:
+            return False, "Key is missing."
+
+        blocked = {"ctrl+alt+del", "ctrl+alt+delete", "super", "win"}
+        if raw in blocked:
+            return False, "That system shortcut is not allowed."
+
+        aliases = {
+            "enter": "return",
+            "return": "return",
+            "انتر": "return",
+            "tab": "tab",
+            "escape": "esc",
+            "esc": "esc",
+            "backspace": "backspace",
+            "delete": "delete",
+            "space": "space",
+            "up": "up",
+            "down": "down",
+            "left": "left",
+            "right": "right",
+            "equals": "=",
+            "equal": "=",
+            "يساوي": "=",
+        }
+        mapped = aliases.get(raw, raw)
+        try:
+            if "+" in mapped:
+                parts = [p.strip() for p in mapped.split("+") if p.strip()]
+                pyautogui.hotkey(*parts)
+            else:
+                pyautogui.press(mapped)
+            return True, f"Pressed {key_spec}."
+        except Exception as err:
+            return False, f"Key press failed: {err}"
+
+    def get_running_status(self, lang="en"):
+        """Return currently active/open windows and notable running user apps."""
+        live = self.get_live_open_state()
+        active_id = self._get_active_window_id()
+        is_ar = (lang == "ar")
+
+        if live:
+            items = []
+            active_label = None
+            for win in live:
+                app_name = win.get("comm") or win.get("wm_class", "").split(".")[-1] or "app"
+                title = (win.get("title") or "").strip()
+                label = f"{app_name}: {title}" if title else app_name
+                try:
+                    norm_w = f"0x{int(win['window_id'], 16):08x}"
+                except ValueError:
+                    norm_w = win["window_id"]
+                if active_id and norm_w == active_id:
+                    active_label = label
+                if label not in items:
+                    items.append(label)
+
+            if is_ar:
+                head = f"النافذة النشطة دلوقتي: {active_label}. " if active_label else ""
+                return True, f"{head}البرامج المفتوحة حالياً ({len(items)}): " + "، ".join(items[:8])
+            head = f"Currently active: {active_label}. " if active_label else ""
+            return True, f"{head}Open windows ({len(items)}): " + ", ".join(items[:8])
+
+        # Fallback to notable running processes if window manager list is empty
+        proc_map = self._get_process_info_map()
+        common_apps = []
+        interesting = ("firefox", "chrome", "code", "nautilus", "gnome-text-editor", "gedit", "gnome-calculator", "vlc", "ptyxis", "gnome-terminal")
+        for info in proc_map.values():
+            comm = info.get("comm", "")
+            if any(k in comm for k in interesting) and comm not in common_apps:
+                common_apps.append(comm)
+        if common_apps:
+            if is_ar:
+                return True, "التطبيقات الشغالة حالياً: " + "، ".join(common_apps[:8])
+            return True, "Currently running apps: " + ", ".join(common_apps[:8])
+        return True, ("مفيش تطبيقات ظاهرة مفتوحة دلوقتي غير فوكسي." if is_ar else "No other user applications appear open right now.")
+
+    def get_time(self, lang="en"):
+        now = datetime.now()
+        if lang == "ar":
+            hour_12 = now.strftime("%I").lstrip("0") or "12"
+            minute = now.strftime("%M")
+            period = "صباحاً" if now.hour < 12 else "مساءً"
+            return True, f"الساعة دلوقتي {hour_12}:{minute} {period}."
+        return True, f"It's {now.strftime('%I:%M %p').lstrip('0')}."
+
+    def get_date(self, lang="en"):
+        now = datetime.now()
+        if lang == "ar":
+            days_ar = {
+                0: "الإثنين", 1: "الثلاثاء", 2: "الأربعاء",
+                3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد",
+            }
+            months_ar = {
+                1: "يناير", 2: "فبراير", 3: "مارس", 4: "أبريل",
+                5: "مايو", 6: "يونيو", 7: "يوليو", 8: "أغسطس",
+                9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر",
+            }
+            return True, f"النهارده {days_ar[now.weekday()]}، {now.day} {months_ar[now.month]} {now.year}."
+        return True, f"Today is {now.strftime('%A, %B')} {now.day}, {now.year}."
+
+    def get_temperature(self, query="", lang="en"):
+        """Read local thermal sensors if asked about device/CPU, or state naturally if local weather temperature is unavailable."""
+        q_cf = str(query or "").casefold()
+        asks_device = any(k in q_cf for k in ("cpu", "device", "system", "laptop", "pc", "المعالج", "الجهاز", "اللابتوب", "البروسيسور"))
+
+        temps = []
+        for p in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
+            try:
+                raw = Path(p).read_text(encoding="utf-8").strip()
+                val = int(raw) / 1000.0
+                if -20.0 <= val <= 130.0:
+                    temps.append(val)
+            except Exception:
+                continue
+
+        if asks_device and temps:
+            avg_t = sum(temps) / len(temps)
+            if lang == "ar":
+                return True, f"درجة حرارة الجهاز الحالية حوالي {avg_t:.1f} درجة مئوية."
+            return True, f"Your system temperature is currently around {avg_t:.1f}°C."
+
+        if lang == "ar":
+            if temps:
+                return True, f"درجة حرارة الطقس المحلية مش متاحة من غير إنترنت، لكن حرارة الجهاز الحالية {temps[0]:.1f} درجة مئوية."
+            return True, "مفيش مصدر محلي متاح لدرجة حرارة الطقس دلوقتي."
+        if temps:
+            return True, f"Local weather temperature isn't available from local system sources, though your device sensor reads {temps[0]:.1f}°C."
+        return True, "Local temperature data is not available from system sources right now."
+
     # =========================================
-    # FIREFOX
+    # FIREFOX & VIDEO PLAYBACK
     # =========================================
+
+    def _focus_browser_window(self, app_hint="firefox"):
+        try:
+            if which("wmctrl"):
+                res = self.run_command(["wmctrl", "-a", app_hint], timeout=2)
+                if res and res.returncode == 0:
+                    return True
+        except Exception:
+            pass
+        return False
 
     def open_website(self, website, english_phonetic=None):
         if not website:
@@ -1552,24 +2050,25 @@ class LinuxExecutor:
             return False, "Firefox is not installed."
 
         try:
+            self._record_focus()
             before_ids = {w["window_id"] for w in self.get_live_open_state()}
             subprocess.Popen(
-                [firefox, "--new-tab", url],
+                [firefox, url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True
             )
-            self._wait_until_new_window_or_app_opens(["firefox"], before_ids, timeout=8.0)
+            self._wait_until_new_window_or_app_opens(["firefox"], before_ids, timeout=5.0)
+            time.sleep(0.15)
+            self._focus_browser_window("firefox")
+            self._record_focus()
+            self.last_context_kind = "browser"
             return True, f"Opened {url} in Firefox ({resolution})."
         except OSError as error:
             return False, f"Could not launch Firefox: {error}"
 
     def browser_navigate(self, url):
         return self.open_website(url)
-
-    # =========================================
-    # WEB & VIDEO SEARCH
-    # =========================================
 
     def search_web(self, query, platform=None):
         if not query:
@@ -1621,113 +2120,64 @@ class LinuxExecutor:
         success, message = self.browser_navigate(url)
         return (True, f"Showing YouTube results for {query}.") if success else (False, message)
 
-    def _fetch_yt_titles(self, query, limit=10):
-        command = ["yt-dlp"] if which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
-        result = self.run_command(
-            command + ["--flat-playlist", "--dump-single-json", f"ytsearch{limit}:{query}"],
-            timeout=30
-        )
-        titles = []
-        if result and result.returncode == 0:
-            try:
-                payload = json.loads(result.stdout)
-                for entry in payload.get("entries") or []:
-                    if entry.get("id"):
-                        titles.append(entry.get("title", ""))
-            except (json.JSONDecodeError, AttributeError):
-                pass
-        return titles
-
     def play_video(self, query=None, platform="youtube", selection=None):
-        """Search for a YouTube video, identify its visible title using OCR,
-        and click the matching result on the screen, with a direct YouTube watch fallback.
+        """
+        يشغّل الفيديو مباشرة عبر yt-dlp وفتح رابط المشاهدة في Firefox،
+        أو بالنقر عبر pyautogui عند تحديد عنوان/ترتيب على الشاشة.
         """
         platform = str(platform or "youtube").lower()
         if platform not in ("youtube", "يوتيوب", ""):
             return False, "Only YouTube playback is supported."
 
-        if not query and selection is None:
-            return False, "No video title provided."
+        sel_idx = None
+        if selection is not None:
+            try:
+                val = int(selection)
+                if val >= 1:
+                    sel_idx = val - 1
+            except (ValueError, TypeError):
+                sel_idx = None
 
-        try:
-            target_title = ""
-            if selection is not None and self.last_video_titles:
-                try:
-                    index = int(selection) - 1
-                    if 0 <= index < len(self.last_video_titles):
-                        target_title = self.last_video_titles[index]
-                    elif not self.last_video_query:
-                        return False, "Invalid video selection."
-                except (ValueError, TypeError):
-                    return False, "Invalid video selection."
-            elif query:
-                titles = self._fetch_yt_titles(query, limit=10)
-                if titles:
-                    self.last_video_titles = titles
+        if sel_idx is not None and self.last_video_ids and 0 <= sel_idx < len(self.last_video_ids):
+            vid_id = self.last_video_ids[sel_idx]
+            title = self.last_video_titles[sel_idx] if sel_idx < len(self.last_video_titles) else vid_id
+            watch_url = f"https://www.youtube.com/watch?v={vid_id}"
+            ok, msg = self.browser_navigate(watch_url)
+            return (True, f"Playing '{title}' on YouTube.") if ok else (False, msg)
 
-                if self.last_video_titles:
-                    q_norm = self.normalize_name(query)
-                    ranked = []
-                    for title in self.last_video_titles:
-                        t_norm = self.normalize_name(title)
-                        score = difflib.SequenceMatcher(None, q_norm, t_norm).ratio()
-                        if q_norm in t_norm:
-                            score = max(score, 0.75)
-                        ranked.append((score, title))
-                    ranked.sort(reverse=True, key=lambda item: item[0])
-                    best_score, best_title = ranked[0]
-                    if best_score >= 0.30:
-                        target_title = best_title
+        search_term = str(query or self.last_video_query or "").strip()
+        if not search_term:
+            return False, "No video title or selection was provided."
 
-            search_label = query or target_title or self.last_video_query
-            if not search_label:
-                return False, "Video name is missing."
+        command = ["yt-dlp"] if which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+        limit = max(5, (sel_idx + 1) if sel_idx is not None else 1)
 
-            search_url = "https://www.youtube.com/results?search_query=" + quote_plus(search_label)
-            self.browser_navigate(search_url)
-            time.sleep(5)
+        result = self.run_command(
+            command + ["--flat-playlist", "--dump-single-json", f"ytsearch{limit}:{search_term}"],
+            timeout=25
+        )
 
-            if self.screen:
-                candidates_to_try = []
-                if target_title:
-                    candidates_to_try.append(target_title)
-                    words = target_title.split()
-                    for length in range(min(5, len(words)), 1, -1):
-                        candidates_to_try.append(" ".join(words[:length]))
-                if query and query not in candidates_to_try:
-                    candidates_to_try.append(query)
+        if result and result.returncode == 0:
+            try:
+                payload = json.loads(result.stdout)
+                entries = [e for e in (payload.get("entries") or []) if e.get("id")]
+                if entries:
+                    self.last_video_query = search_term
+                    self.last_video_ids = [e["id"] for e in entries]
+                    self.last_video_titles = [e.get("title", "") for e in entries]
 
-                for cand in candidates_to_try:
-                    clicked, msg = self.screen.click_text(cand)
-                    if clicked:
-                        return True, msg
+                    pick = sel_idx if (sel_idx is not None and sel_idx < len(entries)) else 0
+                    chosen = entries[pick]
+                    watch_url = f"https://www.youtube.com/watch?v={chosen['id']}"
+                    ok, msg = self.browser_navigate(watch_url)
+                    if ok:
+                        return True, f"Playing '{chosen.get('title', search_term)}' on YouTube."
+                    return False, msg
+            except (json.JSONDecodeError, AttributeError):
+                pass
 
-            # Fallback: open selected or top video directly via yt-dlp ID
-            video_id = None
-            if selection is not None:
-                try:
-                    idx = int(selection) - 1
-                    if 0 <= idx < len(self.last_video_ids):
-                        video_id = self.last_video_ids[idx]
-                except (ValueError, TypeError):
-                    pass
-
-            if not video_id:
-                command = ["yt-dlp"] if which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
-                res = self.run_command(
-                    command + ["--no-warnings", "--skip-download", "--print", "id", f"ytsearch1:{search_label}"],
-                    timeout=30
-                )
-                if res and res.returncode == 0 and res.stdout.strip():
-                    video_id = res.stdout.strip().splitlines()[0]
-
-            if video_id:
-                return self.browser_navigate("https://www.youtube.com/watch?v=" + video_id)
-
-            return False, f"Could not locate '{search_label}' on screen."
-
-        except Exception as e:
-            return False, f"Error while selecting video: {e}"
+        fallback_url = "https://www.youtube.com/results?search_query=" + quote_plus(search_term)
+        return self.browser_navigate(fallback_url)
 
     # =========================================
     # VOLUME
@@ -1740,26 +2190,64 @@ class LinuxExecutor:
             return "pactl"
         return None
 
-    def change_volume(self, direction, amount=5):
+    def _get_current_volume_state(self, backend):
+        """Return (percent_int_or_None, is_muted_bool)."""
+        if backend == "wpctl":
+            res = self.run_command(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=2)
+            if res and res.returncode == 0:
+                m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", res.stdout)
+                muted = "[MUTED]" in res.stdout.upper()
+                if m:
+                    return max(0, min(100, int(round(float(m.group(1)) * 100)))), muted
+        elif backend == "pactl":
+            res = self.run_command(["pactl", "get-sink-volume", "@DEFAULT_AUDIO_SINK@"], timeout=2)
+            muted_res = self.run_command(["pactl", "get-sink-mute", "@DEFAULT_AUDIO_SINK@"], timeout=2)
+            muted = bool(muted_res and "yes" in (muted_res.stdout or "").lower())
+            if res and res.returncode == 0:
+                m = re.search(r"(\d+)%", res.stdout)
+                if m:
+                    return max(0, min(100, int(m.group(1)))), muted
+        return None, False
+
+    def change_volume(self, direction, amount=10):
         backend = self.volume_backend()
         if not backend:
             return False, "No supported volume controller found."
 
         try:
-            amount = max(1, min(100, int(amount)))
+            step = max(1, min(100, int(amount)))
         except (ValueError, TypeError):
-            amount = 5
+            step = 10
 
-        val = f"{amount}%+" if direction == "up" else f"{amount}%-"
-        pval = f"+{amount}%" if direction == "up" else f"-{amount}%"
+        current, is_muted = self._get_current_volume_state(backend)
+
+        # When raising from zero/low/muted, ensure unmuted and at least 10-step pacing when small default
+        if direction == "up":
+            if is_muted:
+                self.mute(False)
+            if current is not None and current <= 10 and step < 10:
+                step = 10
+
+        if current is not None:
+            target_vol = max(0, min(100, current + step if direction == "up" else current - step))
+            if backend == "wpctl":
+                result = self.run_command(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{target_vol}%"])
+            else:
+                result = self.run_command(["pactl", "set-sink-volume", "@DEFAULT_AUDIO_SINK@", f"{target_vol}%"])
+            if result and result.returncode == 0:
+                return True, f"Volume set to {target_vol}%."
+            return False, "Volume change failed."
+
+        val = f"{step}%+" if direction == "up" else f"{step}%-"
+        pval = f"+{step}%" if direction == "up" else f"-{step}%"
 
         if backend == "wpctl":
-            result = self.run_command(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", val])
+            result = self.run_command(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", val])
         else:
-            result = self.run_command(["pactl", "set-sink-volume", "@DEFAULT_SINK@", pval])
+            result = self.run_command(["pactl", "set-sink-volume", "@DEFAULT_AUDIO_SINK@", pval])
 
         if result and result.returncode == 0:
-            return True, f"Volume {'increased' if direction == 'up' else 'decreased'} by {amount}%."
+            return True, f"Volume {'increased' if direction == 'up' else 'decreased'} by {step}%."
         return False, "Volume change failed."
 
     def set_volume(self, value):
@@ -1775,7 +2263,7 @@ class LinuxExecutor:
         if backend == "wpctl":
             result = self.run_command(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{value}%"])
         else:
-            result = self.run_command(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{value}%"])
+            result = self.run_command(["pactl", "set-sink-volume", "@DEFAULT_AUDIO_SINK@", f"{value}%"])
 
         if result and result.returncode == 0:
             return True, f"Volume set to {value}%."
@@ -1790,20 +2278,33 @@ class LinuxExecutor:
         if backend == "wpctl":
             result = self.run_command(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", value])
         else:
-            result = self.run_command(["pactl", "set-sink-mute", "@DEFAULT_SINK@", value])
+            result = self.run_command(["pactl", "set-sink-mute", "@DEFAULT_AUDIO_SINK@", value])
 
         if result and result.returncode == 0:
             return True, "Volume muted." if enabled else "Volume unmuted."
         return False, "Could not change mute state."
 
     # =========================================
-    # DYNAMIC CASE-INSENSITIVE FILE SEARCH & DISAMBIGUATION
+    # HOME SCOPE, TRASH & BILINGUAL FILE SEARCH
     # =========================================
 
+    def _home_root(self) -> Path:
+        return self.security.home
+
+    def _trash_paths(self):
+        home = self._home_root()
+        trash_root = home / ".local" / "share" / "Trash"
+        files_dir = trash_root / "files"
+        info_dir = trash_root / "info"
+        index_file = home / ".local" / "share" / "voxy" / "trash_index.json"
+        return files_dir, info_dir, index_file
+
+    def _pdf_cmd_file(self) -> Path:
+        return self._home_root() / ".local" / "share" / "voxy" / "pdf_annotator_cmd.json"
+
     def _resolve_folder_path(self, folder_name, english_phonetic=None):
-        """يُستخدم فقط لتحديد مسار الإنشاء الصريح (create_structure)."""
-        home = Path.home().resolve()
-        candidates = self._ordered_candidates(folder_name, english_phonetic)
+        home = self._home_root()
+        candidates = self.name_resolver.english_candidates(folder_name, english_phonetic=english_phonetic)
         if not candidates:
             return home
 
@@ -1811,25 +2312,72 @@ class LinuxExecutor:
             if cand.casefold() in ("home", "هوم", "الهوم"):
                 return home
 
-            p = Path(cand).expanduser()
-            if not p.is_absolute():
-                p = home / p
-            norm_p = Path(os.path.normpath(p))
-            if norm_p.exists():
-                return norm_p
+            ok, resolved = self.security._inside_home(cand, must_exist=False)
+            if ok and resolved is not None:
+                if resolved.exists() and not self.security._is_hidden(resolved):
+                    return resolved
 
             try:
+                norm_cand = normalize_text(cand)
                 for entry in home.iterdir():
-                    if entry.is_dir() and entry.name.casefold() == cand.casefold():
-                        return entry.resolve()
+                    if entry.is_dir() and not entry.name.startswith("."):
+                        resolved_entry = entry.resolve()
+                        try:
+                            resolved_entry.relative_to(home)
+                        except ValueError:
+                            continue
+                        if normalize_text(entry.name) == norm_cand:
+                            return resolved_entry
+            except OSError:
+                pass
+
+        # Arabic fallback check on existing top-level folders in Home
+        for ar_cand in self.name_resolver.arabic_fallback_candidates(folder_name, english_phonetic=english_phonetic):
+            norm_ar = normalize_text(ar_cand)
+            try:
+                for entry in home.iterdir():
+                    if entry.is_dir() and not entry.name.startswith("."):
+                        resolved_entry = entry.resolve()
+                        try:
+                            resolved_entry.relative_to(home)
+                        except ValueError:
+                            continue
+                        if normalize_text(entry.name) == norm_ar:
+                            return resolved_entry
             except OSError:
                 pass
 
         preferred = english_phonetic or folder_name
-        p = Path(str(preferred).strip()).expanduser()
-        if not p.is_absolute():
-            p = home / p
-        return Path(os.path.normpath(p))
+        ok, resolved = self.security._inside_home(str(preferred).strip(), must_exist=False)
+        if not ok or resolved is None or self.security._is_hidden(resolved):
+            return None
+        return resolved
+
+    def _resolve_explicit_home_queries(self, clean_queries, search_root, only_dirs=False, only_files=False):
+        """Handle explicit paths (e.g. 'Downloads/a.txt', '../etc', '/etc/passwd') safely inside Home."""
+        home = self._home_root()
+        base = (search_root or home).resolve()
+        explicit_hits = []
+        blocked_explicit = False
+
+        for q in clean_queries:
+            if not (self.security._looks_like_path(q) or os.sep in q or "/" in q or "\\" in q):
+                continue
+            cand_path = Path(q).expanduser()
+            if not cand_path.is_absolute():
+                cand_path = base / cand_path
+            ok, resolved, _ = self.security.validate_path_inside_home(cand_path, must_exist=True, allow_hidden=False)
+            if not ok:
+                blocked_explicit = True
+                continue
+            if only_dirs and not resolved.is_dir():
+                continue
+            if only_files and resolved.is_dir():
+                continue
+            if resolved not in explicit_hits:
+                explicit_hits.append(resolved)
+
+        return explicit_hits, blocked_explicit
 
     def _fast_search_candidates(
         self,
@@ -1839,8 +2387,13 @@ class LinuxExecutor:
         only_dirs=False,
         only_files=False
     ):
-        """يبحث في كل الملفات والفولدرات (Case-insensitive) ويعيد كل الحالات (OS, oS, Os, os)."""
-        root = search_root or Path.home().resolve()
+        home = self._home_root()
+        root = (search_root or home).resolve()
+        try:
+            root.relative_to(home)
+        except ValueError:
+            return [], []
+
         clean_queries = [
             str(q).strip().rstrip("/") for q in query_names
             if q and str(q).strip()
@@ -1851,14 +2404,22 @@ class LinuxExecutor:
 
         for q in clean_queries:
             if q.casefold() in ("home", "هوم", "الهوم"):
-                return [Path.home().resolve()], []
+                return [home], []
+
+        explicit_hits, blocked_explicit = self._resolve_explicit_home_queries(
+            clean_queries, root, only_dirs=only_dirs, only_files=only_files
+        )
+        if explicit_hits:
+            return explicit_hits, []
+        if blocked_explicit and all(self.security._looks_like_path(q) for q in clean_queries):
+            return [], []
 
         exact_matches = []
         fuzzy_matches = []
         seen_paths = set()
 
-        norm_targets = {Path(q).name.casefold() for q in clean_queries}
-        compact_targets = {re.sub(r"[\s_\-]+", "", Path(q).name.casefold()) for q in clean_queries}
+        norm_targets = {normalize_text(Path(q).name) for q in clean_queries}
+        compact_targets = {compact_text(Path(q).name) for q in clean_queries}
 
         for current, dirs, files in os.walk(root, followlinks=False):
             rel_parts = Path(current).relative_to(root).parts
@@ -1877,18 +2438,27 @@ class LinuxExecutor:
                 items_to_check.extend(files)
 
             for item in items_to_check:
-                full_path = (Path(current) / item).resolve()
+                if item.startswith("."):
+                    continue
+                try:
+                    full_path = (Path(current) / item).resolve()
+                    full_path.relative_to(home)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if self.security._is_hidden(full_path):
+                    continue
+
                 p_str = str(full_path)
                 if p_str in seen_paths:
                     continue
 
-                item_lower = item.casefold()
-                item_compact = re.sub(r"[\s_\-]+", "", item_lower)
-                stem_lower = Path(item).stem.casefold()
+                item_norm = normalize_text(item)
+                item_compact = compact_text(item)
+                stem_norm = normalize_text(Path(item).stem)
 
                 if (
-                    item_lower in norm_targets
-                    or (not only_dirs and stem_lower in norm_targets)
+                    item_norm in norm_targets
+                    or (not only_dirs and stem_norm in norm_targets)
                     or item_compact in compact_targets
                 ):
                     exact_matches.append(full_path)
@@ -1897,10 +2467,10 @@ class LinuxExecutor:
 
                 is_similar = False
                 for nt in norm_targets:
-                    if len(nt) >= 3 and (nt in item_lower or item_lower in nt):
+                    if len(nt) >= 3 and (nt in item_norm or item_norm in nt):
                         is_similar = True
                         break
-                    ratio = difflib.SequenceMatcher(None, nt, item_lower).ratio()
+                    ratio = difflib.SequenceMatcher(None, nt, item_norm).ratio()
                     if ratio >= 0.72:
                         is_similar = True
                         break
@@ -1923,8 +2493,13 @@ class LinuxExecutor:
         only_dirs=False,
         only_files=False
     ):
+        # Stage 1: English / normalized / phonetic / symbol matching inside Home
+        english_queries = self.name_resolver.english_candidates(
+            target, english_phonetic=english_phonetic
+        )
+
         literal_matches = []
-        for cand in self._ordered_candidates(target, english_phonetic):
+        for cand in english_queries:
             exact, _ = self._fast_search_candidates(
                 [cand],
                 search_root=search_root,
@@ -1939,9 +2514,7 @@ class LinuxExecutor:
         symbol_matches = []
         if symbol_variant and str(symbol_variant).strip():
             sym_clean = str(symbol_variant).strip()
-            if sym_clean.casefold() not in {
-                c.casefold() for c in self._ordered_candidates(target, english_phonetic)
-            }:
+            if sym_clean.casefold() not in {c.casefold() for c in english_queries}:
                 sym_exact, _ = self._fast_search_candidates(
                     [sym_clean],
                     search_root=search_root,
@@ -1967,33 +2540,147 @@ class LinuxExecutor:
         if symbol_matches:
             return symbol_matches
 
-        all_queries = self._ordered_candidates(target, english_phonetic)
+        all_stage1 = list(english_queries)
         if symbol_variant and str(symbol_variant).strip():
-            all_queries.append(str(symbol_variant).strip())
-        _, fuzzy = self._fast_search_candidates(
-            all_queries,
+            all_stage1.append(str(symbol_variant).strip())
+        _, fuzzy_stage1 = self._fast_search_candidates(
+            all_stage1,
             search_root=search_root,
             max_depth=max_depth,
             only_dirs=only_dirs,
             only_files=only_files
         )
-        return fuzzy
+        if fuzzy_stage1:
+            return fuzzy_stage1
+
+        # Stage 2: Arabic-script transliteration fallback inside Home
+        # Skip transliteration fallback when user gave an explicit path escaping Home.
+        if self.security._looks_like_path(str(target or "")):
+            ok_path, _ = self.security._inside_home(str(target), must_exist=False)
+            if not ok_path:
+                return []
+
+        arabic_queries = self.name_resolver.arabic_fallback_candidates(
+            target, english_phonetic=english_phonetic
+        )
+        if arabic_queries:
+            ar_exact, ar_fuzzy = self._fast_search_candidates(
+                arabic_queries,
+                search_root=search_root,
+                max_depth=max_depth,
+                only_dirs=only_dirs,
+                only_files=only_files
+            )
+            if ar_exact:
+                return ar_exact
+            if ar_fuzzy:
+                return ar_fuzzy
+
+        return []
+
+    def _scoped_search(
+        self,
+        target,
+        english_phonetic=None,
+        symbol_variant=None,
+        max_depth=5,
+        only_dirs=False,
+        only_files=False,
+        search_root=None
+    ):
+        """Search strictly inside current_directory when inside an open folder, else Home."""
+        home = self._home_root()
+        if search_root is not None:
+            return self._search_with_literal_and_symbol_logic(
+                target=target,
+                english_phonetic=english_phonetic,
+                symbol_variant=symbol_variant,
+                search_root=search_root,
+                max_depth=max_depth,
+                only_dirs=only_dirs,
+                only_files=only_files,
+            )
+
+        raw_t = str(target or "").strip()
+        is_explicit_path = self.security._looks_like_path(raw_t)
+        active_dir = self.current_directory or home
+
+        if active_dir != home and active_dir.is_dir() and not is_explicit_path:
+            hits = self._search_with_literal_and_symbol_logic(
+                target=target,
+                english_phonetic=english_phonetic,
+                symbol_variant=symbol_variant,
+                search_root=active_dir,
+                max_depth=1,
+                only_dirs=only_dirs,
+                only_files=only_files,
+            )
+            if hits:
+                return hits
+
+            hits = self._search_with_literal_and_symbol_logic(
+                target=target,
+                english_phonetic=english_phonetic,
+                symbol_variant=symbol_variant,
+                search_root=active_dir,
+                max_depth=4,
+                only_dirs=only_dirs,
+                only_files=only_files,
+            )
+            if hits:
+                return hits
+
+            if not only_files:
+                pinned = self._resolve_pinned_folder(raw_t)
+                if pinned is not None:
+                    return [pinned]
+                norm_t = normalize_text(raw_t)
+                std_map = {"home": home, "هوم": home, "الهوم": home}
+                for pname in self.security.PROTECTED_NAMES:
+                    std_map[pname.casefold()] = home / pname
+                for k_name, ar_list in self.name_resolver.aliases.items():
+                    if k_name in std_map and any(normalize_text(a) == norm_t for a in ar_list):
+                        if std_map[k_name].exists():
+                            return [std_map[k_name].resolve()]
+                if norm_t in std_map and std_map[norm_t].exists():
+                    return [std_map[norm_t].resolve()]
+
+            return []
+
+        return self._search_with_literal_and_symbol_logic(
+            target=target,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            search_root=home,
+            max_depth=max_depth,
+            only_dirs=only_dirs,
+            only_files=only_files,
+        )
 
     def _open_path_with_xdg(self, path_obj):
-        opener = which("xdg-open")
+        allowed, resolved, msg = self.security.validate_path_inside_home(path_obj, must_exist=True, allow_hidden=False)
+        if not allowed:
+            return False, msg
+
+        self._record_focus()
+        opener = (which("nautilus") if resolved.is_dir() else None) or which("xdg-open")
         if not opener:
             return False, "xdg-open is not installed."
         try:
             before_ids = {w["window_id"] for w in self.get_live_open_state()}
             subprocess.Popen(
-                [opener, str(path_obj)],
+                [opener, str(resolved)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True
             )
-            if path_obj.is_dir():
-                self._wait_until_new_window_or_app_opens([path_obj.name, "nautilus", "thunar", "dolphin"], before_ids, timeout=4.0)
-            return True, f"Opened {path_obj}"
+            if resolved.is_dir():
+                self._set_current_directory(resolved, push_history=True)
+                self._wait_until_new_window_or_app_opens([resolved.name, "nautilus", "thunar", "dolphin"], before_ids, timeout=3.5)
+            else:
+                self._wait_until_new_window_or_app_opens([resolved.stem], before_ids, timeout=2.5)
+            self._record_focus()
+            return True, f"Opened {resolved}"
         except OSError as error:
             return False, str(error)
 
@@ -2012,7 +2699,7 @@ class LinuxExecutor:
         return "clarification", msg
 
     # =========================================
-    # FILE OPERATIONS (OPEN, LIST, DELETE, MOVE, RENAME, CREATE)
+    # FILE OPERATIONS
     # =========================================
 
     def open_local_file(self, target, parent_folder=None, english_phonetic=None, symbol_variant=None):
@@ -2020,16 +2707,19 @@ class LinuxExecutor:
             return False, "File or folder name is missing."
 
         self._sync_pending_candidates([])
+        t_cf = str(target).strip().casefold()
+        if t_cf in ("trash", "سلة المهملات", "المحذوفات", "المهملات", "سله المهملات", "recycle bin"):
+            return self.list_trash()
 
         if parent_folder:
-            parent_matches = self._search_with_literal_and_symbol_logic(
+            parent_matches = self._scoped_search(
                 target=parent_folder,
                 max_depth=3,
                 only_dirs=True
             )
             if len(parent_matches) == 1 and parent_matches[0].is_dir():
                 parent_path = parent_matches[0]
-                matches = self._search_with_literal_and_symbol_logic(
+                matches = self._scoped_search(
                     target=target,
                     english_phonetic=english_phonetic,
                     symbol_variant=symbol_variant,
@@ -2044,15 +2734,23 @@ class LinuxExecutor:
                 else:
                     return False, f"الملف أو الفولدر '{target}' غير موجود داخل '{parent_path}'."
 
-        matches = self._search_with_literal_and_symbol_logic(
+        pinned = self._resolve_pinned_folder(target)
+        matches = self._scoped_search(
             target=target,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
             max_depth=5
         )
+        if not matches and pinned is not None:
+            matches = [pinned]
 
         if not matches:
-            return False, f"الملف أو الفولدر '{target}' غير موجود على الجهاز."
+            scope_note = (
+                f" داخل '{self.current_directory}'"
+                if self.current_directory and self.current_directory != self._home_root()
+                else " على الجهاز"
+            )
+            return False, f"الملف أو الفولدر '{target}' غير موجود{scope_note}."
 
         if len(matches) == 1:
             return self._open_path_with_xdg(matches[0])
@@ -2062,11 +2760,15 @@ class LinuxExecutor:
 
     def list_directory(self, target, english_phonetic=None, symbol_variant=None):
         if not target:
-            return False, "Folder path is missing."
+            folder = self.current_directory or self._home_root()
+            return self._execute_list_on_path(folder)
 
         self._sync_pending_candidates([])
+        t_cf = str(target).strip().casefold()
+        if t_cf in ("trash", "سلة المهملات", "المحذوفات", "المهملات", "سله المهملات", "recycle bin"):
+            return self.list_trash()
 
-        matches = self._search_with_literal_and_symbol_logic(
+        matches = self._scoped_search(
             target=target,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
@@ -2075,51 +2777,80 @@ class LinuxExecutor:
         )
 
         if not matches:
-            return False, f"الفولدر '{target}' غير موجود على الجهاز."
+            return False, f"الفولدر '{target}' غير موجود."
 
         if len(matches) > 1:
             self._sync_pending_candidates(matches[:30], operation="list")
-            return self._format_disambiguation_prompt(target, self.last_search_candidates, "أعرض محتويات")
+            return self._format_disambiguation_prompt(target, self.last_search_candidates, "أفتح")
 
         return self._execute_list_on_path(matches[0])
 
     def _execute_list_on_path(self, folder: Path):
-        home = Path.home().resolve()
+        ok, resolved, sec_msg = self.security.validate_path_inside_home(folder, must_exist=True, allow_hidden=False)
+        if not ok:
+            return False, sec_msg
+        if not resolved.is_dir():
+            return False, "The requested path is not a folder."
+
+        open_ok, open_msg = self._open_path_with_xdg(resolved)
+        if not open_ok:
+            return False, open_msg
         try:
-            folder = folder.resolve(strict=True)
-            if home != folder and home not in folder.parents:
-                return False, "Access outside your Home folder is not allowed."
-
-            if not folder.is_dir():
-                return False, "The requested path is not a folder."
-
-            items = sorted(folder.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
-
-            # حفظ النتيجة في auto_save.txt وفتحه تلقائياً
-            self._append_and_open_auto_save(folder, items)
-
+            items = sorted(resolved.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
             if not items:
-                return True, f"الفولدر '{folder}' فاضي (تم تسجيله في auto_save.txt)."
+                return True, f"Opened {resolved} (empty folder)."
+            return True, f"Opened {resolved} ({len(items)} items)."
+        except OSError:
+            return True, f"Opened {resolved}."
 
-            lines = [
-                f"{'[Folder]' if item.is_dir() else '[File]'} {item.name}"
-                for item in items
-            ]
-            return True, f"تم حفظ وعرض محتويات {folder} في auto_save.txt:\n" + "\n".join(lines)
+    def go_home_folder(self):
+        home = self._home_root()
+        self._set_current_directory(home, push_history=True)
+        return self._open_path_with_xdg(home)
 
-        except FileNotFoundError:
-            return False, "Folder not found."
-        except OSError as error:
-            return False, str(error)
+    def go_back(self):
+        """Go back to previous/parent folder if in folder context, else browser Alt+Left."""
+        home = self._home_root()
+        active_wins = self.get_live_open_state()
+        active_id = self._get_active_window_id()
+        active_is_fm = False
+        for w in active_wins:
+            try:
+                norm_w = f"0x{int(w['window_id'], 16):08x}"
+            except ValueError:
+                norm_w = w["window_id"]
+            if active_id and norm_w == active_id:
+                comm = (w.get("comm") or "").lower()
+                cls = (w.get("wm_class") or "").lower()
+                if any(fm in comm or fm in cls for fm in ("nautilus", "thunar", "dolphin", "nemo", "files")):
+                    active_is_fm = True
+                break
 
-    def delete_item(self, target, confirm_callback=None, english_phonetic=None, symbol_variant=None):
+        if active_is_fm or (self.last_context_kind == "folder" and self.current_directory != home):
+            prev_dir = self.dir_history.pop() if self.dir_history else (
+                self.current_directory.parent if self.current_directory != home else home
+            )
+            ok, resolved, _ = self.security.validate_path_inside_home(prev_dir, must_exist=True, allow_hidden=False)
+            if ok and resolved.is_dir():
+                self.current_directory = resolved
+            else:
+                self.current_directory = home
+            self._sync_current_dir_context()
+            if active_is_fm and PYAUTOGUI_AVAILABLE:
+                pyautogui.hotkey("alt", "left")
+                return True, f"Went back to {self.current_directory}."
+            return self._open_path_with_xdg(self.current_directory)
+
+        return self.browser_key("Alt+Left")
+
+    def delete_item(self, target, confirm_callback=None, english_phonetic=None, symbol_variant=None, permanent=False):
         if not target:
             return False, "Target is missing."
 
         self.delete_batch = None
         self._sync_pending_candidates([])
 
-        matches = self._search_with_literal_and_symbol_logic(
+        matches = self._scoped_search(
             target=target,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
@@ -2133,16 +2864,13 @@ class LinuxExecutor:
             self._sync_pending_candidates(
                 matches[:30],
                 operation="delete",
-                extra={"confirm_callback": confirm_callback}
+                extra={"confirm_callback": confirm_callback, "permanent": bool(permanent)}
             )
             return self._format_disambiguation_prompt(target, self.last_search_candidates, "أمسح")
 
-        return self._execute_delete_on_path(matches[0], confirm_callback)
-
-    # ----- multi-delete (several deletions in one spoken request) -----
+        return self._execute_delete_on_path(matches[0], confirm_callback, permanent=bool(permanent))
 
     def _run_delete_batch(self, delete_actions, confirm_callback=None):
-        """Run the batch and shape the result like execute_one does."""
         self.delete_batch = {"paths": [], "notes": [], "queue": list(delete_actions)}
         status, message = self._advance_delete_batch(confirm_callback)
         if status == "confirmation":
@@ -2158,7 +2886,7 @@ class LinuxExecutor:
         while batch and batch["queue"]:
             data = batch["queue"].pop(0)
             target = data.get("file_name") or data.get("folder_name") or data.get("target")
-            matches = self._search_with_literal_and_symbol_logic(
+            matches = self._scoped_search(
                 target=target,
                 english_phonetic=data.get("english_phonetic"),
                 symbol_variant=data.get("symbol_variant"),
@@ -2182,7 +2910,7 @@ class LinuxExecutor:
         if not allowed:
             batch["notes"].append(f"{Path(str(path)).name}: {sec_msg}")
             return
-        home = Path.home().resolve()
+        home = self._home_root()
         protected = {home} | {
             home / name for name in (
                 "Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"
@@ -2208,15 +2936,15 @@ class LinuxExecutor:
             question += f"(اتخطيت:\n{notes})\n"
         question += "(قولي موافقة / تمام للتأكيد، أو إلغاء للتراجع)"
         return self._request_voice_confirmation(
-            question, {"kind": "delete_many", "paths": [str(p) for p in paths]}
+            question, {"kind": "delete_many", "paths": [str(p) for p in paths], "permanent": False}
         )
 
-    def _execute_delete_on_path(self, path: Path, confirm_callback=None):
+    def _execute_delete_on_path(self, path: Path, confirm_callback=None, permanent=False):
         allowed, resolved_path, sec_msg = self.security.validate_delete_target(path)
         if not allowed:
             return False, sec_msg
 
-        home = Path.home().resolve()
+        home = self._home_root()
         parent = resolved_path.parent.resolve()
 
         protected = {home} | {
@@ -2229,42 +2957,313 @@ class LinuxExecutor:
         if (parent != home and home not in parent.parents) or resolved_path in protected:
             return False, "This item cannot be deleted."
 
-        return self._request_voice_confirmation(
-            f"متأكدة إنك عايزة تمسحي:\n{resolved_path}\n(قولي موافقة / تمام للتأكيد، أو إلغاء للتراجع)",
-            {"kind": "delete", "path": str(resolved_path)}
-        )
+        if permanent:
+            return self._request_voice_confirmation(
+                f"تحذير: الحذف النهائي لا يمكن التراجع عنه.\nمتأكدة إنك عايزة تمسحي نهائياً:\n{resolved_path}\n(قولي موافقة / تمام للتأكيد، أو إلغاء للتراجع)",
+                {"kind": "permanent_delete", "path": str(resolved_path)}
+            )
 
-    def _perform_actual_delete(self, path: Path):
+        return self._perform_actual_delete(resolved_path, permanent=False)
+
+    def _load_trash_index(self):
+        _, _, index_file = self._trash_paths()
+        try:
+            if index_file.exists():
+                data = json.loads(index_file.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save_trash_index(self, entries):
+        _, _, index_file = self._trash_paths()
+        index_file.parent.mkdir(parents=True, exist_ok=True)
+        index_file.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _move_to_managed_trash(self, resolved_path: Path):
+        files_dir, info_dir, _ = self._trash_paths()
+        files_dir.mkdir(parents=True, exist_ok=True)
+        info_dir.mkdir(parents=True, exist_ok=True)
+
+        base_name = resolved_path.name
+        trash_name = base_name
+        counter = 1
+        while (files_dir / trash_name).exists() or (info_dir / f"{trash_name}.trashinfo").exists():
+            stem = Path(base_name).stem
+            suffix = Path(base_name).suffix
+            trash_name = f"{stem}_{int(time.time())}_{counter}{suffix}"
+            counter += 1
+
+        from urllib.parse import quote
+        dest_in_trash = files_dir / trash_name
+        deleted_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        info_path = info_dir / f"{trash_name}.trashinfo"
+        encoded_orig = quote(str(resolved_path), safe="/")
+        info_content = f"[Trash Info]\nPath={encoded_orig}\nDeletionDate={deleted_at}\n"
+
+        shutil.move(str(resolved_path), str(dest_in_trash))
+        info_path.write_text(info_content, encoding="utf-8")
+
+        entry = {
+            "trash_name": trash_name,
+            "original_name": resolved_path.name,
+            "original_path": str(resolved_path),
+            "trash_file": str(dest_in_trash),
+            "info_file": str(info_path),
+            "deleted_at": deleted_at,
+            "is_dir": dest_in_trash.is_dir(),
+        }
+        entries = self._load_trash_index()
+        entries.append(entry)
+        self._save_trash_index(entries)
+        self._push_undo({"kind": "restore_trash", "entry": entry})
+        return True, f"Moved {resolved_path} to Trash."
+
+    def _perform_actual_delete(self, path: Path, permanent=False):
         allowed, resolved_path, sec_msg = self.security.validate_delete_target(path)
         if not allowed:
             return False, sec_msg
 
         try:
-            if which("gio"):
-                result = self.run_command(["gio", "trash", str(resolved_path)])
-                if result and result.returncode == 0:
-                    return True, f"Moved {resolved_path} to Trash."
+            if not permanent:
+                return self._move_to_managed_trash(resolved_path)
 
             if resolved_path.is_symlink() or resolved_path.is_file():
                 resolved_path.unlink()
             else:
                 shutil.rmtree(resolved_path)
 
-            return True, f"Deleted {resolved_path}."
+            return True, f"Permanently deleted {resolved_path}."
 
         except OSError as error:
             return False, str(error)
 
-    def move_item(self, source_path, destination_path, english_phonetic=None, symbol_variant=None):
+    def _collect_trash_entries(self):
+        files_dir, info_dir, _ = self._trash_paths()
+        entries = self._load_trash_index()
+        by_name = {e.get("trash_name"): e for e in entries if e.get("trash_name")}
+
+        if files_dir.exists():
+            for item in files_dir.iterdir():
+                if item.name in by_name:
+                    continue
+                orig_path = ""
+                deleted_at = ""
+                info_p = info_dir / f"{item.name}.trashinfo"
+                if info_p.exists():
+                    for line in info_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.startswith("Path="):
+                            orig_path = unquote(line.split("=", 1)[1].strip())
+                        elif line.startswith("DeletionDate="):
+                            deleted_at = line.split("=", 1)[1].strip()
+                if orig_path:
+                    ok_orig, _ = self.security._inside_home(orig_path, must_exist=False)
+                    if ok_orig:
+                        by_name[item.name] = {
+                            "trash_name": item.name,
+                            "original_name": Path(orig_path).name or item.name,
+                            "original_path": orig_path,
+                            "trash_file": str(item),
+                            "info_file": str(info_p) if info_p.exists() else "",
+                            "deleted_at": deleted_at,
+                            "is_dir": item.is_dir(),
+                        }
+
+        valid = [e for e in by_name.values() if Path(e["trash_file"]).exists()]
+        return valid
+
+    def _open_trash_directly(self):
+        files_dir, _, _ = self._trash_paths()
+        files_dir.mkdir(parents=True, exist_ok=True)
+        self._record_focus()
+        try:
+            if which("nautilus"):
+                subprocess.Popen(
+                    ["nautilus", "trash:///"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            elif which("gio"):
+                subprocess.Popen(
+                    ["gio", "open", "trash:///"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            elif which("xdg-open"):
+                subprocess.Popen(
+                    ["xdg-open", str(files_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except OSError:
+            pass
+
+    def list_trash(self):
+        self._open_trash_directly()
+        entries = self._collect_trash_entries()
+        entries.sort(key=lambda e: e.get("deleted_at", ""), reverse=True)
+        if not entries:
+            return True, "Opened Trash (currently empty)."
+        recent = [f"{e['original_name']}" for e in entries[:5]]
+        return True, f"Opened Trash ({len(entries)} items; most recent: {', '.join(recent)})."
+
+    def empty_trash(self):
+        entries = self._collect_trash_entries()
+        if not entries:
+            return True, "سلة المهملات (Trash) فارغة بالفعل."
+        return self._request_voice_confirmation(
+            f"تحذير: إفراغ سلة المهملات هيحذف {len(entries)} عناصر نهائياً ولا يمكن التراجع عنه.\nمتأكدة؟ (قولي موافقة / تمام للتأكيد، أو إلغاء)",
+            {"kind": "empty_trash"}
+        )
+
+    def _perform_empty_trash(self):
+        files_dir, info_dir, _ = self._trash_paths()
+        removed = 0
+        for d in (files_dir, info_dir):
+            if not d.exists():
+                continue
+            for item in list(d.iterdir()):
+                try:
+                    if item.is_dir() and not item.is_symlink():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                    if d == files_dir:
+                        removed += 1
+                except OSError:
+                    pass
+        self._save_trash_index([])
+        return True, f"Emptied Trash ({removed} items permanently removed)."
+
+    def restore_item(self, target, destination_path=None, english_phonetic=None, symbol_variant=None):
+        if not target:
+            return False, "Restore target is missing."
+
+        self._sync_pending_candidates([])
+        entries = self._collect_trash_entries()
+        if not entries:
+            return False, "سلة المهملات فارغة، لا توجد عناصر للاسترجاع."
+
+        # Stage 1: English / normalized matching, Stage 2: Arabic fallback matching
+        stage1 = self.name_resolver.english_candidates(
+            target, english_phonetic=english_phonetic
+        )
+        if symbol_variant:
+            stage1.append(str(symbol_variant).strip())
+
+        def match_entries(queries):
+            q_norms = {normalize_text(Path(q).name) for q in queries if q}
+            q_compacts = {compact_text(Path(q).name) for q in queries if q}
+            exact, fuzzy = [], []
+            for e in entries:
+                name = e.get("original_name") or Path(e["trash_file"]).name
+                n_norm = normalize_text(name)
+                n_comp = compact_text(name)
+                s_norm = normalize_text(Path(name).stem)
+                if n_norm in q_norms or s_norm in q_norms or n_comp in q_compacts:
+                    exact.append(e)
+                elif any((len(qn) >= 3 and (qn in n_norm or n_norm in qn)) or difflib.SequenceMatcher(None, qn, n_norm).ratio() >= 0.72 for qn in q_norms):
+                    fuzzy.append(e)
+            return exact or fuzzy
+
+        matched = match_entries(stage1)
+        if not matched:
+            ar_cands = self.name_resolver.arabic_fallback_candidates(target, english_phonetic=english_phonetic)
+            if ar_cands:
+                matched = match_entries(ar_cands)
+
+        if not matched:
+            return False, f"العنصر '{target}' غير موجود في سلة المهملات."
+
+        if len(matched) > 1:
+            trash_map = {str(Path(e["trash_file"]).resolve()): e for e in matched[:30]}
+            self._sync_pending_candidates(
+                [Path(e["trash_file"]).resolve() for e in matched[:30]],
+                operation="restore",
+                extra={"trash_map": trash_map, "destination_path": destination_path}
+            )
+            return self._format_disambiguation_prompt(target, self.last_search_candidates, "أسترجع")
+
+        return self._execute_restore_entry(matched[0], destination_path=destination_path)
+
+    def _execute_restore_entry(self, entry: dict, destination_path=None):
+        if destination_path:
+            dst_folder = self._resolve_folder_path(destination_path)
+            if dst_folder is None:
+                return False, "Restore destination must be inside your Home folder."
+            if dst_folder.exists() and dst_folder.is_dir():
+                dst = dst_folder / entry["original_name"]
+            else:
+                dst = dst_folder
+        else:
+            dst = Path(entry["original_path"])
+
+        ok, resolved_dst, msg = self.security.validate_path_inside_home(dst, must_exist=False, allow_hidden=False)
+        if not ok:
+            return False, msg
+
+        if resolved_dst.exists() or resolved_dst.is_symlink():
+            return self._request_voice_confirmation(
+                f"العنصر '{resolved_dst}' موجود بالفعل. هل تريدين استبداله بالنسخة المسترجعة؟",
+                {"kind": "overwrite_restore", "entry": entry, "dst": str(resolved_dst)}
+            )
+
+        return self._perform_restore_entry(entry, resolved_dst, overwrite=False)
+
+    def _perform_restore_entry(self, entry: dict, resolved_dst: Path, overwrite=False):
+        ok, final_dst, msg = self.security.validate_path_inside_home(resolved_dst, must_exist=False, allow_hidden=False)
+        if not ok:
+            return False, msg
+
+        trash_file = Path(entry["trash_file"])
+        if not trash_file.exists():
+            return False, "Trashed item no longer exists."
+
+        try:
+            if final_dst.exists() or final_dst.is_symlink():
+                if not overwrite:
+                    return False, f"'{final_dst}' already exists."
+                if final_dst.is_dir() and not final_dst.is_symlink():
+                    shutil.rmtree(final_dst)
+                else:
+                    final_dst.unlink()
+
+            final_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(trash_file), str(final_dst))
+
+            info_p = Path(entry.get("info_file") or "")
+            if info_p.is_file():
+                info_p.unlink(missing_ok=True)
+
+            entries = [e for e in self._load_trash_index() if e.get("trash_name") != entry.get("trash_name")]
+            self._save_trash_index(entries)
+            return True, f"Restored {entry['original_name']} to {final_dst}."
+        except OSError as error:
+            return False, str(error)
+
+    def move_item(self, source_path, destination_path, english_phonetic=None, symbol_variant=None, parent_folder=None):
         if not source_path or not destination_path:
             return False, "Source or destination path is missing."
 
         self._sync_pending_candidates([])
 
-        src_matches = self._search_with_literal_and_symbol_logic(
+        search_root = None
+        if parent_folder:
+            p_matches = self._scoped_search(
+                target=parent_folder, max_depth=4, only_dirs=True
+            )
+            if len(p_matches) == 1:
+                search_root = p_matches[0]
+
+        src_matches = self._scoped_search(
             target=source_path,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
+            search_root=search_root,
             max_depth=5
         )
 
@@ -2282,46 +3281,143 @@ class LinuxExecutor:
         return self._execute_move_on_path(src_matches[0], destination_path)
 
     def _execute_move_on_path(self, source_resolved: Path, destination_path: str):
-        home = Path.home().resolve()
-
         dst_matches = self._search_with_literal_and_symbol_logic(
             target=destination_path,
-            max_depth=4,
+            max_depth=5,
             only_dirs=True
         )
+        if not dst_matches:
+            pinned = self._resolve_pinned_folder(destination_path)
+            if pinned is not None:
+                dst_matches = [pinned]
         if not dst_matches:
             return False, f"الفولدر الوجهة '{destination_path}' غير موجود على الجهاز."
 
         destination_resolved = dst_matches[0].resolve()
+        ok, src, dst, sec_msg = self.security.validate_move_target(source_resolved, destination_resolved)
+        if not ok:
+            return False, sec_msg
 
+        new_path = dst / src.name
+        if new_path.exists() or new_path.is_symlink():
+            return self._request_voice_confirmation(
+                f"العنصر '{new_path}' موجود بالفعل في الوجهة. هل تريدين استبداله؟",
+                {"kind": "overwrite_move", "src": str(src), "dst": str(dst)}
+            )
+
+        return self._perform_move(src, dst, overwrite=False)
+
+    def _perform_move(self, src: Path, dst_dir: Path, overwrite=False):
+        ok, src_res, dst_res, sec_msg = self.security.validate_move_target(src, dst_dir)
+        if not ok:
+            return False, sec_msg
         try:
-            source_resolved.relative_to(home)
-            destination_resolved.relative_to(home)
-
-            if not destination_resolved.is_dir():
-                return False, "Destination must be an existing folder."
-
-            if source_resolved == destination_resolved:
-                return False, "Source and destination are the same."
-
-            if source_resolved.is_dir():
-                try:
-                    destination_resolved.relative_to(source_resolved)
-                    return False, "Cannot move a folder into itself."
-                except ValueError:
-                    pass
-
-            new_path = destination_resolved / source_resolved.name
+            new_path = dst_res / src_res.name
             if new_path.exists() or new_path.is_symlink():
-                return False, "An item with the same name already exists."
-
-            shutil.move(str(source_resolved), str(new_path))
-            return True, f"Moved {source_resolved} to {new_path}."
-
+                if not overwrite:
+                    return False, "An item with the same name already exists."
+                if new_path.is_dir() and not new_path.is_symlink():
+                    shutil.rmtree(new_path)
+                else:
+                    new_path.unlink()
+            shutil.move(str(src_res), str(new_path))
+            self._push_undo({"kind": "move", "src": str(src_res), "dst": str(new_path)})
+            if self.current_directory == src_res:
+                self._set_current_directory(new_path, push_history=False)
+            return True, f"Moved {src_res} to {new_path}."
         except FileNotFoundError:
             return False, "Source or destination was not found."
-        except ValueError:
-            return False, "Moving items outside your Home folder is not allowed."
+        except OSError as error:
+            return False, str(error)
+
+    def copy_item(self, source_path, destination_path, english_phonetic=None, symbol_variant=None, parent_folder=None):
+        if not source_path or not destination_path:
+            return False, "Source or destination path is missing."
+
+        self._sync_pending_candidates([])
+
+        search_root = None
+        if parent_folder:
+            p_matches = self._scoped_search(
+                target=parent_folder, max_depth=4, only_dirs=True
+            )
+            if len(p_matches) == 1:
+                search_root = p_matches[0]
+
+        src_matches = self._scoped_search(
+            target=source_path,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            search_root=search_root,
+            max_depth=5
+        )
+
+        if not src_matches:
+            return False, f"العنصر '{source_path}' غير موجود على الجهاز."
+
+        if len(src_matches) > 1:
+            self._sync_pending_candidates(
+                src_matches[:30],
+                operation="copy",
+                extra={"destination_path": destination_path}
+            )
+            return self._format_disambiguation_prompt(source_path, self.last_search_candidates, "أنسخ")
+
+        return self._execute_copy_on_path(src_matches[0], destination_path)
+
+    def _execute_copy_on_path(self, source_resolved: Path, destination_path: str):
+        # First try matching an existing destination folder anywhere inside Home
+        dst_matches = self._search_with_literal_and_symbol_logic(
+            target=destination_path,
+            max_depth=5,
+            only_dirs=True
+        )
+        if dst_matches:
+            dest_candidate = dst_matches[0]
+        else:
+            pinned = self._resolve_pinned_folder(destination_path)
+            if pinned is not None:
+                dest_candidate = pinned
+            else:
+                dest_candidate = self._resolve_folder_path(destination_path)
+                if dest_candidate is None:
+                    return False, "Destination must be inside your Home folder."
+                if not dest_candidate.parent.exists() or not dest_candidate.parent.is_dir():
+                    return False, f"الفولدر الوجهة '{destination_path}' غير موجود على الجهاز."
+
+        ok, src, dst_final, sec_msg = self.security.validate_copy_target(
+            source_resolved, dest_candidate, overwrite=False
+        )
+        if not ok:
+            if dst_final is not None and (dst_final.exists() or dst_final.is_symlink()):
+                return self._request_voice_confirmation(
+                    f"العنصر '{dst_final}' موجود بالفعل. هل تريدين استبداله بالنسخة المنسوخة؟",
+                    {"kind": "overwrite_copy", "src": str(src), "dst": str(dst_final)}
+                )
+            return False, sec_msg
+
+        return self._perform_copy(src, dst_final, overwrite=False)
+
+    def _perform_copy(self, source_path: Path, dest_path: Path, overwrite=False):
+        ok, src, dst_final, sec_msg = self.security.validate_copy_target(
+            source_path, dest_path, overwrite=overwrite, target_is_final=True
+        )
+        if not ok:
+            return False, sec_msg
+
+        try:
+            dst_final.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                if dst_final.exists() and overwrite:
+                    shutil.rmtree(dst_final)
+                shutil.copytree(str(src), str(dst_final), symlinks=False)
+            else:
+                if dst_final.is_symlink() and overwrite:
+                    dst_final.unlink()
+                shutil.copy2(str(src), str(dst_final))
+            if not overwrite:
+                self._push_undo({"kind": "delete_created", "path": str(dst_final)})
+            return True, f"Copied {src} to {dst_final}."
         except OSError as error:
             return False, str(error)
 
@@ -2331,7 +3427,7 @@ class LinuxExecutor:
 
         self._sync_pending_candidates([])
 
-        matches = self._search_with_literal_and_symbol_logic(
+        matches = self._scoped_search(
             target=source_path,
             english_phonetic=english_phonetic,
             symbol_variant=symbol_variant,
@@ -2352,23 +3448,273 @@ class LinuxExecutor:
         return self._execute_rename_on_path(matches[0], new_name)
 
     def _execute_rename_on_path(self, source_resolved: Path, new_name: str):
-        home = Path.home().resolve()
+        ok, src, sec_msg = self.security.validate_path_inside_home(
+            source_resolved, must_exist=True, allow_hidden=False
+        )
+        if not ok:
+            return False, sec_msg
+        if self.security._is_protected(src):
+            return False, "This folder is protected and cannot be renamed."
+
         clean_new_name = Path(str(new_name).strip()).name
-        if not clean_new_name:
+        if not clean_new_name or clean_new_name.startswith("."):
             return False, "Invalid new name."
+        ext_err = self.security._check_extension(clean_new_name, "new name")
+        if ext_err:
+            return False, ext_err
 
         try:
-            source_resolved.relative_to(home)
-            target_path = source_resolved.parent / clean_new_name
-            if target_path.exists():
+            target_path = src.parent / clean_new_name
+            if target_path.exists() or target_path.is_symlink():
                 return False, f"يوجد بالفعل عنصر باسم '{clean_new_name}' في نفس المسار."
 
-            source_resolved.rename(target_path)
-            return True, f"Renamed '{source_resolved}' to '{target_path}'."
-        except ValueError:
-            return False, "Renaming items outside your Home folder is not allowed."
+            src.rename(target_path)
+            self._push_undo({"kind": "rename", "old": str(src), "new": str(target_path)})
+            if self.current_directory == src:
+                self._set_current_directory(target_path, push_history=False)
+            return True, f"Renamed '{src}' to '{target_path}'."
         except OSError as error:
             return False, str(error)
+
+    def get_metadata(self, target, parent_folder=None, english_phonetic=None, symbol_variant=None):
+        if not target:
+            return False, "Target is missing."
+
+        self._sync_pending_candidates([])
+        search_root = None
+        if parent_folder:
+            p_matches = self._scoped_search(
+                target=parent_folder, max_depth=4, only_dirs=True
+            )
+            if len(p_matches) == 1:
+                search_root = p_matches[0]
+
+        matches = self._scoped_search(
+            target=target,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            search_root=search_root,
+            max_depth=5
+        )
+        if not matches:
+            return False, f"الملف أو الفولدر '{target}' غير موجود على الجهاز."
+
+        if len(matches) > 1:
+            self._sync_pending_candidates(matches[:30], operation="metadata")
+            return self._format_disambiguation_prompt(target, self.last_search_candidates, "أعرض معلومات")
+
+        return self._execute_metadata_on_path(matches[0])
+
+    def _execute_metadata_on_path(self, path: Path):
+        ok, resolved, sec_msg = self.security.validate_path_inside_home(
+            path, must_exist=True, allow_hidden=False
+        )
+        if not ok:
+            return False, sec_msg
+
+        try:
+            st = resolved.stat()
+            kind = "Folder" if resolved.is_dir() else "File"
+            modified = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            perms = oct(st.st_mode & 0o777)
+            size_bytes = st.st_size
+            if resolved.is_dir():
+                children = list(resolved.iterdir())
+                extra_line = f"Items       : {len(children)}"
+            else:
+                extra_line = f"Extension   : {resolved.suffix or '(none)'}"
+
+            details = "\n".join([
+                f"Name        : {resolved.name}",
+                f"Path        : {resolved}",
+                f"Type        : {kind}",
+                f"Size        : {size_bytes} bytes",
+                f"Permissions : {perms}",
+                f"Modified    : {modified}",
+                extra_line,
+            ])
+            return True, details
+        except OSError as error:
+            return False, str(error)
+
+    def edit_text_file(self, target, content=None, action="append", english_phonetic=None, symbol_variant=None):
+        if not target:
+            return False, "Text file name is missing."
+
+        raw_suffix = Path(str(target).strip()).suffix.lower()
+        if raw_suffix and raw_suffix not in self.security.TEXT_EDIT_EXTENSIONS:
+            return False, "Text editing is restricted to simple .txt files only."
+
+        self._sync_pending_candidates([])
+        matches = self._scoped_search(
+            target=target,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            max_depth=5,
+            only_files=True
+        )
+        txt_matches = [m for m in matches if m.suffix.lower() == ".txt"]
+        if not txt_matches:
+            if matches:
+                return False, "Text editing is restricted to simple .txt files only."
+            return False, f"الملف النصي '{target}' غير موجود داخل Home."
+
+        if len(txt_matches) > 1:
+            self._sync_pending_candidates(
+                txt_matches[:30],
+                operation="edit_txt",
+                extra={"content": content or "", "action": action or "append"}
+            )
+            return self._format_disambiguation_prompt(target, self.last_search_candidates, "أعدل")
+
+        return self._execute_edit_text_on_path(txt_matches[0], content=content, mode=action)
+
+    def _execute_edit_text_on_path(self, path: Path, content=None, mode="append"):
+        ok, resolved, sec_msg = self.security.validate_text_edit_target(path)
+        if not ok:
+            return False, sec_msg
+
+        text = str(content or "")
+        edit_mode = str(mode or "append").lower()
+        if edit_mode in ("replace", "write"):
+            return self._request_voice_confirmation(
+                f"هل تريدين استبدال محتوى الملف:\n{resolved}\n(قولي موافقة / تمام للتأكيد، أو إلغاء للتراجع)",
+                {"kind": "overwrite_edit", "path": str(resolved), "content": text}
+            )
+        return self._perform_text_edit(resolved, text, mode=edit_mode)
+
+    def _perform_text_edit(self, path: Path, text: str, mode="append"):
+        ok, resolved, sec_msg = self.security.validate_text_edit_target(path)
+        if not ok:
+            return False, sec_msg
+
+        try:
+            existing = resolved.read_text(encoding="utf-8")
+            if mode in ("replace", "write"):
+                updated = text
+            elif mode == "prepend":
+                sep = "\n" if (text and existing and not text.endswith("\n")) else ""
+                updated = text + sep + existing
+            else:
+                sep = "\n" if (existing and not existing.endswith("\n") and text) else ""
+                updated = existing + sep + text
+
+            resolved.write_text(updated, encoding="utf-8")
+            self._push_undo({"kind": "edit_txt", "path": str(resolved), "prev": existing})
+            return True, f"Updated {resolved}."
+        except OSError as error:
+            return False, str(error)
+
+    def _send_pdf_command(self, action, color=None, mode=None, output_path=None):
+        payload = {"action": action}
+        if color:
+            payload["color"] = normalize_pen_color(color)
+        if mode:
+            payload["mode"] = mode
+        if output_path:
+            payload["output_path"] = str(output_path)
+        write_annotator_command(self._pdf_cmd_file(), payload)
+        details = []
+        if mode:
+            details.append(f"tool={mode}")
+        if color:
+            details.append(f"color={payload['color']}")
+        if action:
+            details.append(f"action={action}")
+        return True, "PDF annotator updated (" + ", ".join(details) + ")."
+
+    def annotate_pdf(
+        self,
+        target=None,
+        action="open",
+        color=None,
+        mode=None,
+        destination_path=None,
+        english_phonetic=None,
+        symbol_variant=None
+    ):
+        act = str(action or "open").lower()
+        norm_color = normalize_pen_color(color) if color else None
+
+        if target:
+            matches = self._scoped_search(
+                target=target,
+                english_phonetic=english_phonetic,
+                symbol_variant=symbol_variant,
+                max_depth=5,
+                only_files=True
+            )
+            pdf_matches = [m for m in matches if m.suffix.lower() == ".pdf"]
+            if not pdf_matches:
+                return False, f"ملف PDF '{target}' غير موجود داخل Home."
+            if len(pdf_matches) > 1:
+                self._sync_pending_candidates(
+                    pdf_matches[:30],
+                    operation="annotate_pdf",
+                    extra={"action": act, "color": norm_color or "red", "mode": mode or "pen"}
+                )
+                return self._format_disambiguation_prompt(target, self.last_search_candidates, "أفتح للكتابة بالقلم")
+            return self._execute_annotate_pdf_on_path(
+                pdf_matches[0], action=act, color=norm_color, mode=mode, destination_path=destination_path
+            )
+
+        if act == "save" and destination_path:
+            dst_resolved = self._resolve_folder_path(destination_path)
+            if dst_resolved is None:
+                return False, "Save destination must be inside your Home folder."
+            ok_w, final_dst, w_msg = self.security.validate_write_target(dst_resolved, overwrite=False)
+            if not ok_w:
+                ok_ov, final_ov, ov_msg = self.security.validate_write_target(dst_resolved, overwrite=True)
+                if ok_ov and (final_ov.exists() or final_ov.is_symlink()):
+                    return self._request_voice_confirmation(
+                        f"الملف '{final_ov}' موجود بالفعل. هل تريدين استبداله؟",
+                        {"kind": "overwrite_pdf_save", "dst": str(final_ov)}
+                    )
+                return False, ov_msg if not ok_ov else w_msg
+            return self._send_pdf_command("save", output_path=final_dst)
+
+        if act in ("set_color", "set_tool", "undo", "clear", "save", "close"):
+            return self._send_pdf_command(act, color=norm_color, mode=mode)
+
+        return False, "Please specify which PDF file to annotate."
+
+    def _execute_annotate_pdf_on_path(self, pdf_path: Path, action="open", color=None, mode=None, destination_path=None):
+        ok, resolved, msg = self.security.validate_pdf_target(pdf_path)
+        if not ok:
+            return False, msg
+
+        self.active_pdf_path = resolved
+        use_color = normalize_pen_color(color, default="red")
+        use_mode = mode if mode in ("pen", "highlighter") else "pen"
+
+        if action in ("set_color", "set_tool", "undo", "clear", "save", "close") and (
+            self.pdf_annotator_proc is not None and self.pdf_annotator_proc.poll() is None
+        ):
+            return self._send_pdf_command(action, color=use_color if color else None, mode=mode)
+
+        annotator_script = Path(__file__).resolve().parent / "pdf_annotator.py"
+        if not annotator_script.is_file():
+            return False, "PDF annotator module is missing."
+
+        cmd_file = self._pdf_cmd_file()
+        try:
+            self.pdf_annotator_proc = subprocess.Popen(
+                [sys.executable, str(annotator_script), str(resolved), use_color, use_mode, str(cmd_file)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, f"Opened PDF annotator for {resolved.name} ({use_mode}, {use_color})."
+        except OSError as error:
+            return False, f"Could not launch PDF annotator: {error}"
+
+    def _write_file_confirmed(self, file_path: Path, content: str, overwrite=False):
+        ok, resolved, msg = self.security.validate_write_target(file_path, overwrite=overwrite)
+        if not ok:
+            return False, msg
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(str(content or ""), encoding="utf-8")
+        return True, f"Created file: {resolved}"
 
     def create_structure(
         self,
@@ -2378,10 +3724,16 @@ class LinuxExecutor:
         target=None,
         english_phonetic=None
     ):
-        home = Path.home().resolve()
+        home = self._home_root()
 
         try:
-            base_folder = self._resolve_folder_path(target, english_phonetic=english_phonetic).resolve()
+            if target:
+                base_folder = self._resolve_folder_path(target, english_phonetic=english_phonetic)
+            else:
+                base_folder = self.current_directory or home
+            if base_folder is None:
+                return False, "Target folder must be inside your Home directory."
+            base_folder = base_folder.resolve()
 
             if home not in (base_folder, *base_folder.parents):
                 return False, "Target folder must be inside home directory."
@@ -2390,17 +3742,35 @@ class LinuxExecutor:
 
             if base_folder not in (folder, *folder.parents):
                 return False, "Invalid folder path."
-
-            folder.mkdir(parents=True, exist_ok=True)
+            if self.security._is_hidden(folder):
+                return False, "Creating folders in hidden/system locations is not allowed."
 
             if file_name:
                 file_path = (folder / file_name).resolve()
                 if folder not in file_path.parents:
                     return False, "Invalid file path."
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                file_path.write_text(str(content or ""), encoding="utf-8")
-                return True, f"Created file: {file_path}"
+                ok, resolved, sec_msg = self.security.validate_write_target(file_path, overwrite=False)
+                if not ok:
+                    if file_path.exists() or file_path.is_symlink():
+                        ok_ov, resolved_ov, ov_msg = self.security.validate_write_target(file_path, overwrite=True)
+                        if not ok_ov:
+                            return False, ov_msg
+                        folder.mkdir(parents=True, exist_ok=True)
+                        return self._request_voice_confirmation(
+                            f"الملف '{resolved_ov}' موجود بالفعل. هل تريدين استبدال محتواه؟\n(قولي موافقة / تمام للتأكيد، أو إلغاء للتراجع)",
+                            {"kind": "overwrite_create", "path": str(resolved_ov), "content": str(content or "")}
+                        )
+                    return False, sec_msg
+                folder.mkdir(parents=True, exist_ok=True)
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                resolved.write_text(str(content or ""), encoding="utf-8")
+                self._push_undo({"kind": "delete_created", "path": str(resolved)})
+                return True, f"Created file: {resolved}"
 
+            existed = folder.exists()
+            folder.mkdir(parents=True, exist_ok=True)
+            if not existed:
+                self._push_undo({"kind": "delete_created", "path": str(folder)})
             return True, f"Created folder: {folder}"
 
         except OSError as error:
@@ -2411,7 +3781,6 @@ class LinuxExecutor:
     # =========================================
 
     def _parse_selection_number(self, selection):
-        """يحول selection سواء كان رقماً (1, 2, 3...) أو نصاً ترتيبياً إلى رقم 1-based."""
         if selection is None:
             return None
         if isinstance(selection, int):
@@ -2423,7 +3792,6 @@ class LinuxExecutor:
         return self._extract_ordinal_index(raw)
 
     def _click_search_result_via_ocr(self, selection_idx: int):
-        """يقرأ عناوين نتائج البحث الظاهرة على الشاشة بالـ OCR ويضغط على النتيجة رقم selection_idx."""
         if not self.screen:
             return False, "Screen OCR is not available."
 
@@ -2444,14 +3812,36 @@ class LinuxExecutor:
             return self._execute_list_on_path(chosen_path)
         elif op == "delete":
             cb = extra.get("confirm_callback") or confirm_callback
+            perm = bool(extra.get("permanent", False))
             if self.delete_batch is not None:
                 self._batch_add_path(chosen_path)
                 return self._advance_delete_batch(cb)
-            return self._execute_delete_on_path(chosen_path, cb)
+            return self._execute_delete_on_path(chosen_path, cb, permanent=perm)
         elif op == "move":
             return self._execute_move_on_path(chosen_path, extra.get("destination_path", ""))
+        elif op == "copy":
+            return self._execute_copy_on_path(chosen_path, extra.get("destination_path", ""))
         elif op == "rename":
             return self._execute_rename_on_path(chosen_path, extra.get("new_name", ""))
+        elif op == "metadata":
+            return self._execute_metadata_on_path(chosen_path)
+        elif op == "edit_txt":
+            return self._execute_edit_text_on_path(
+                chosen_path, content=extra.get("content", ""), mode=extra.get("action", "append")
+            )
+        elif op == "restore":
+            trash_map = extra.get("trash_map") or {}
+            entry = trash_map.get(str(chosen_path.resolve()))
+            if not entry:
+                return False, "Selected item is no longer in Trash."
+            return self._execute_restore_entry(entry, destination_path=extra.get("destination_path"))
+        elif op == "annotate_pdf":
+            return self._execute_annotate_pdf_on_path(
+                chosen_path,
+                action=extra.get("action", "open"),
+                color=extra.get("color", "red"),
+                mode=extra.get("mode", "pen")
+            )
         else:
             return self._open_path_with_xdg(chosen_path)
 
@@ -2470,7 +3860,6 @@ class LinuxExecutor:
         if sel_num is None and parent_hint:
             sel_num = self._extract_ordinal_index(parent_hint)
 
-        # 1. إذا لم توجد قائمة ملفات محلية معلقة، اضغط على النتيجة من الشاشة بالـ OCR أولاً ثم ابحث بالرابط كبديل
         if not self.last_search_candidates:
             if sel_num is not None:
                 idx = sel_num - 1
@@ -2500,7 +3889,6 @@ class LinuxExecutor:
 
             return False, "There is no active search list to choose from."
 
-        # 2. التعامل مع قائمة الملفات المحلية المعلقة (Disambiguation)
         if str(action or "").lower() == "cancel":
             self.delete_batch = None
             self._sync_pending_candidates([])
@@ -2518,8 +3906,18 @@ class LinuxExecutor:
                     return self._run_pending_operation_on_chosen(cand, confirm_callback)
 
         if parent_hint:
-            hint_resolved = self._resolve_folder_path(parent_hint)
             hint_cf = str(parent_hint).strip().casefold()
+            # Support case-sensitivity selection hints directly ("capital" / "lowercase" / "الكابيتال" / "السمول")
+            if any(k in hint_cf for k in ("capital", "upper", "كابيتال", "كبير")):
+                case_matches = [c for c in self.last_search_candidates if any(ch.isupper() for ch in c.name)]
+                if len(case_matches) == 1:
+                    return self._run_pending_operation_on_chosen(case_matches[0], confirm_callback)
+            if any(k in hint_cf for k in ("lower", "small", "سمول", "صغير")):
+                case_matches = [c for c in self.last_search_candidates if c.name == c.name.lower()]
+                if len(case_matches) == 1:
+                    return self._run_pending_operation_on_chosen(case_matches[0], confirm_callback)
+
+            hint_resolved = self._resolve_folder_path(parent_hint)
             parent_matches = [
                 cand for cand in self.last_search_candidates
                 if (
@@ -2548,7 +3946,7 @@ class LinuxExecutor:
         )
 
     # =========================================
-    # SCROLL & BROWSER NAVIGATION (DIRECT ACCESS WITHOUT APPROVAL POPUP)
+    # SCROLL & BROWSER NAVIGATION (VIA PYAUTOGUI)
     # =========================================
 
     def scroll(self, direction, amount=4):
@@ -2560,44 +3958,758 @@ class LinuxExecutor:
         direction = str(direction or "down").lower()
         is_up = direction in ("up", "upward", "أعلى", "فوق", "لفوق")
 
-        if which("xdotool") and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland":
-            button = "4" if is_up else "5"
-            result = self.run_command([
-                "xdotool", "click", "--repeat", str(amount), "--delay", "50", button
-            ])
-            if result and result.returncode == 0:
-                return True, "Scrolled up." if is_up else "Scrolled down."
-
-        if which("ydotool"):
-            wheel_val = str(amount * 3) if is_up else str(-amount * 3)
-            result = self.run_command(["ydotool", "mousewheel", "--", "0", wheel_val])
-            if result and result.returncode == 0:
-                return True, "Scrolled up." if is_up else "Scrolled down."
-
-        try:
-            from pynput.mouse import Controller
-            mouse = Controller()
-            step = amount if is_up else -amount
-            mouse.scroll(0, step)
+        if self.pdf_annotator_proc is not None and self.pdf_annotator_proc.poll() is None:
+            write_annotator_command(
+                self._pdf_cmd_file(),
+                {"action": "scroll", "direction": "up" if is_up else "down", "amount": amount}
+            )
             return True, "Scrolled up." if is_up else "Scrolled down."
-        except Exception:
-            pass
+
+        if PYAUTOGUI_AVAILABLE:
+            try:
+                clicks = amount * 3 if is_up else -(amount * 3)
+                pyautogui.scroll(clicks)
+                return True, "Scrolled up." if is_up else "Scrolled down."
+            except Exception as err:
+                print(f"[pyautogui] Scroll error: {err}")
 
         if which("xdotool"):
-            button = "4" if is_up else "5"
-            result = self.run_command([
-                "xdotool", "click", "--repeat", str(amount), "--delay", "50", button
-            ])
-            if result and result.returncode == 0:
+            btn = "4" if is_up else "5"
+            res = self.run_command(["xdotool", "click", "--repeat", str(amount * 2), btn], timeout=3)
+            if res and res.returncode == 0:
                 return True, "Scrolled up." if is_up else "Scrolled down."
 
-        return False, "Scroll failed. Please ensure xdotool or ydotool is installed."
+        return False, "Scroll failed: pyautogui is not available."
 
     def browser_key(self, key):
-        if not which("xdotool"):
-            return False, "xdotool is not installed."
+        if not PYAUTOGUI_AVAILABLE:
+            return False, "pyautogui is not available."
 
-        result = self.run_command(["xdotool", "key", "--clearmodifiers", key])
-        if result and result.returncode == 0:
-            return True, "Navigation command sent."
-        return False, "Navigation failed."
+        key_map = {
+            "Alt+Left": ("alt", "left"),
+            "Alt+Right": ("alt", "right"),
+            "Alt+Home": ("alt", "home"),
+        }
+        try:
+            if key in key_map:
+                pyautogui.hotkey(*key_map[key])
+            else:
+                pyautogui.press(str(key).lower())
+            return True, "Navigation command sent via pyautogui."
+        except Exception as err:
+            return False, f"Navigation failed: {err}"
+
+    # =========================================
+    # UNDO & NOTEPAD DICTATION HELPERS
+    # =========================================
+
+    def undo_last_action(self):
+        if not self.undo_stack:
+            if self.pdf_annotator_proc is not None and self.pdf_annotator_proc.poll() is None:
+                return self._send_pdf_command("undo")
+            return False, "لا توجد عملية سابقة للتراجع عنها."
+
+        entry = self.undo_stack.pop()
+        kind = entry.get("kind")
+
+        try:
+            if kind == "move":
+                src = Path(entry["src"])
+                dst = Path(entry["dst"])
+                if dst.exists() or dst.is_symlink():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                    return True, f"Undid move: restored {src.name} to {src.parent}."
+                return False, "Cannot undo move: target no longer exists."
+
+            if kind == "rename":
+                old_p = Path(entry["old"])
+                new_p = Path(entry["new"])
+                if new_p.exists() or new_p.is_symlink():
+                    new_p.rename(old_p)
+                    if self.current_directory == new_p:
+                        self._set_current_directory(old_p, push_history=False)
+                    return True, f"Undid rename: restored '{old_p.name}'."
+                return False, "Cannot undo rename: item no longer exists."
+
+            if kind == "delete_created":
+                p = Path(entry["path"])
+                if p.exists() or p.is_symlink():
+                    ok, resolved, sec_msg = self.security.validate_delete_target(p)
+                    if not ok:
+                        return False, sec_msg
+                    self._move_to_managed_trash(resolved)
+                    # Do not keep the undo-of-undo entry recursively
+                    if self.undo_stack and self.undo_stack[-1].get("kind") == "restore_trash":
+                        self.undo_stack.pop()
+                    return True, f"Undid creation: moved {resolved.name} to Trash."
+                return False, "Created item no longer exists."
+
+            if kind == "restore_trash":
+                t_entry = entry["entry"]
+                return self._perform_restore_entry(t_entry, Path(t_entry["original_path"]), overwrite=False)
+
+            if kind == "edit_txt":
+                p = Path(entry["path"])
+                ok, resolved, sec_msg = self.security.validate_text_edit_target(p)
+                if not ok:
+                    return False, sec_msg
+                resolved.write_text(entry.get("prev", ""), encoding="utf-8")
+                return True, f"Undid text edit in {resolved.name}."
+
+            if kind == "organize":
+                restored = 0
+                for src_s, dst_s in reversed(entry.get("moves", [])):
+                    src_p, dst_p = Path(src_s), Path(dst_s)
+                    if dst_p.exists() and not src_p.exists():
+                        shutil.move(str(dst_p), str(src_p))
+                        restored += 1
+                return True, f"Undid organization: restored {restored} files."
+
+        except OSError as error:
+            return False, f"Undo failed: {error}"
+
+        return False, "Nothing to undo."
+
+    def _notepad_executable(self):
+        for candidate in ("gnome-text-editor", "gedit", "xed", "mousepad", "kate"):
+            exe = which(candidate)
+            if exe:
+                return exe
+        return None
+
+    def open_notepad_for_dictation(self, file_name, parent_folder=None):
+        """Create/open a .txt file inside Home and open it directly in Notepad for voice dictation."""
+        if not file_name or not str(file_name).strip():
+            return False, None, "Please provide a .txt filename for writing."
+
+        raw = str(file_name).strip()
+        if not Path(raw).suffix:
+            raw += ".txt"
+        elif Path(raw).suffix.lower() != ".txt":
+            return False, None, "Text editing and dictation are restricted to .txt files only."
+
+        if self.security._looks_like_path(raw):
+            ok, candidate, sec_msg = self.security.validate_path_inside_home(raw, must_exist=False, allow_hidden=False)
+            if not ok:
+                return False, None, sec_msg
+        else:
+            base = self.current_directory or self._home_root()
+            if parent_folder:
+                p_matches = self._scoped_search(target=parent_folder, max_depth=3, only_dirs=True)
+                if len(p_matches) == 1:
+                    base = p_matches[0]
+            candidate = (base / Path(raw).name).resolve()
+
+        ok, resolved, sec_msg = self.security.validate_path_inside_home(candidate, must_exist=False, allow_hidden=False)
+        if not ok:
+            return False, None, sec_msg
+
+        err = self.security._check_extension(resolved.name, "file")
+        if err:
+            return False, None, err
+
+        try:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            if not resolved.exists():
+                resolved.write_text("", encoding="utf-8")
+                self._push_undo({"kind": "delete_created", "path": str(resolved)})
+        except OSError as error:
+            return False, None, str(error)
+
+        editor = self._notepad_executable()
+        if not editor:
+            return False, None, "No supported Notepad/text editor found on this system."
+
+        self._record_focus()
+        before_ids = {w["window_id"] for w in self.get_live_open_state()}
+        try:
+            self.notepad_proc = subprocess.Popen(
+                [editor, str(resolved)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.notepad_file_path = resolved
+            self._wait_until_new_window_or_app_opens(
+                [resolved.name, os.path.basename(editor), "text editor"],
+                before_ids,
+                timeout=4.0,
+            )
+            live = self.get_live_open_state()
+            self.notepad_win_id = None
+            for w in reversed(live):
+                if resolved.name.casefold() in (w.get("title") or "").casefold() or "texteditor" in (w.get("wm_class") or "").casefold():
+                    self.notepad_win_id = w["window_id"]
+                    self._focus_window_id(self.notepad_win_id)
+                    break
+            return True, resolved, f"Opened {resolved.name} in Notepad."
+        except OSError as error:
+            return False, None, f"Could not open Notepad: {error}"
+
+    def _focus_notepad_window(self):
+        if self.notepad_win_id:
+            if self._focus_window_id(self.notepad_win_id):
+                return True
+        if self.notepad_file_path:
+            wins, _ = self._match_live_targets([self.notepad_file_path.name, "gnome-text-editor", "gedit", "xed", "mousepad"])
+            if wins:
+                self.notepad_win_id = wins[-1]["window_id"]
+                return self._focus_window_id(self.notepad_win_id)
+        return False
+
+    def notepad_dictation_type(self, text):
+        self._focus_notepad_window()
+        time.sleep(0.05)
+        return self._type_raw_text(text)
+
+    def notepad_dictation_key(self, key_spec):
+        self._focus_notepad_window()
+        time.sleep(0.05)
+        return self.press_key(key_spec)
+
+    def notepad_dictation_save(self):
+        self._focus_notepad_window()
+        time.sleep(0.05)
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.hotkey("ctrl", "s")
+            time.sleep(0.15)
+            return True, f"Saved {self.notepad_file_path.name if self.notepad_file_path else 'file'}."
+        return False, "pyautogui is not available."
+
+    def notepad_dictation_save_and_exit(self):
+        self._focus_notepad_window()
+        time.sleep(0.05)
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.hotkey("ctrl", "s")
+            time.sleep(0.25)
+        wid = self.notepad_win_id
+        if wid and which("wmctrl"):
+            self.run_command(["wmctrl", "-ic", wid], timeout=3)
+        elif PYAUTOGUI_AVAILABLE:
+            pyautogui.hotkey("ctrl", "w")
+            time.sleep(0.1)
+        fname = self.notepad_file_path.name if self.notepad_file_path else "file"
+        self.notepad_win_id = None
+        self.notepad_file_path = None
+        time.sleep(0.2)
+        self._restore_previous_focus(exclude_win_ids={wid} if wid else None)
+        return True, f"Saved and closed {fname}."
+
+    # =========================================
+    # NEW FILE FEATURES INSIDE HOME
+    # =========================================
+
+    def _load_pinned_folders(self):
+        try:
+            if self.pinned_folders_file.exists():
+                data = json.loads(self.pinned_folders_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_pinned_folders(self, data):
+        self.pinned_folders_file.parent.mkdir(parents=True, exist_ok=True)
+        self.pinned_folders_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _resolve_pinned_folder(self, alias_or_name):
+        if not alias_or_name:
+            return None
+        pins = self._load_pinned_folders()
+        norm_q = normalize_text(alias_or_name)
+        for alias, path_str in pins.items():
+            if normalize_text(alias) == norm_q:
+                ok, resolved, _ = self.security.validate_path_inside_home(path_str, must_exist=True, allow_hidden=False)
+                if ok and resolved.is_dir():
+                    return resolved
+        return None
+
+    def pin_folder(self, action="pin", target=None, bookmark_name=None, english_phonetic=None):
+        act = str(action or "pin").lower()
+        pins = self._load_pinned_folders()
+
+        if act == "list":
+            if not pins:
+                return True, "No pinned folders yet."
+            lines = [f"{i}. {k} -> {v}" for i, (k, v) in enumerate(pins.items(), 1)]
+            return True, "Pinned folders:\n" + "\n".join(lines)
+
+        if act == "open":
+            name = bookmark_name or target
+            resolved = self._resolve_pinned_folder(name)
+            if not resolved:
+                return False, f"Pinned folder '{name}' was not found."
+            return self._open_path_with_xdg(resolved)
+
+        if act == "unpin":
+            key_q = normalize_text(bookmark_name or target or "")
+            removed = [k for k in list(pins.keys()) if normalize_text(k) == key_q]
+            if not removed:
+                return False, f"Bookmark '{bookmark_name or target}' not found."
+            for k in removed:
+                del pins[k]
+            self._save_pinned_folders(pins)
+            return True, f"Unpinned '{removed[0]}'."
+
+        # Pin / bookmark folder
+        if target:
+            matches = self._scoped_search(target=target, english_phonetic=english_phonetic, max_depth=5, only_dirs=True)
+            if not matches:
+                return False, f"Folder '{target}' not found inside Home."
+            if len(matches) > 1:
+                self._sync_pending_candidates(matches[:30], operation="open")
+                return self._format_disambiguation_prompt(target, self.last_search_candidates, "أثبت")
+            folder_path = matches[0]
+        else:
+            folder_path = self.current_directory or self._home_root()
+
+        ok, resolved, sec_msg = self.security.validate_path_inside_home(folder_path, must_exist=True, allow_hidden=False)
+        if not ok or not resolved.is_dir():
+            return False, sec_msg or "Target must be an existing folder inside Home."
+
+        alias = str(bookmark_name or resolved.name).strip()
+        pins[alias] = str(resolved)
+        self._save_pinned_folders(pins)
+        return True, f"Pinned '{resolved.name}' as '{alias}'."
+
+    def search_files(self, query=None, extension=None, recency=None, parent_folder=None, english_phonetic=None, symbol_variant=None):
+        """Smart Search / Filter inside current folder or Home by partial name, type/extension, or recency."""
+        home = self._home_root()
+        root = self.current_directory or home
+        if parent_folder:
+            p_matches = self._scoped_search(target=parent_folder, max_depth=4, only_dirs=True)
+            if len(p_matches) == 1:
+                root = p_matches[0]
+        ok_r, resolved_root, sec_msg = self.security.validate_path_inside_home(root, must_exist=True, allow_hidden=False)
+        if not ok_r or not resolved_root.is_dir():
+            return False, sec_msg
+
+        ext_groups = {
+            "image": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"},
+            "images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"},
+            "صور": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"},
+            "video": {".mp4", ".mkv", ".avi", ".mov", ".webm"},
+            "videos": {".mp4", ".mkv", ".avi", ".mov", ".webm"},
+            "audio": {".mp3", ".wav", ".flac", ".ogg", ".m4a"},
+            "docs": {".pdf", ".txt", ".doc", ".docx", ".md", ".odt"},
+            "documents": {".pdf", ".txt", ".doc", ".docx", ".md", ".odt"},
+        }
+        allowed_exts = None
+        if extension:
+            ext_cf = str(extension).strip().casefold()
+            if ext_cf in ext_groups:
+                allowed_exts = ext_groups[ext_cf]
+            else:
+                if not ext_cf.startswith("."):
+                    ext_cf = "." + ext_cf
+                allowed_exts = {ext_cf}
+
+        min_mtime = None
+        if recency:
+            rec_cf = str(recency).strip().casefold()
+            now_ts = time.time()
+            if any(k in rec_cf for k in ("today", "اليوم", "النهارده", "النهاردة")):
+                min_mtime = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            elif any(k in rec_cf for k in ("yesterday", "امبارح", "أمس")):
+                min_mtime = now_ts - 2 * 86400
+            elif any(k in rec_cf for k in ("week", "أسبوع", "اسبوع")):
+                min_mtime = now_ts - 7 * 86400
+            elif any(k in rec_cf for k in ("month", "شهر")):
+                min_mtime = now_ts - 30 * 86400
+            elif any(k in rec_cf for k in ("recent", "latest", "جديد", "احدث", "أحدث")):
+                min_mtime = now_ts - 7 * 86400
+
+        query_norms = []
+        if query:
+            for c in self.name_resolver.english_candidates(query, english_phonetic=english_phonetic):
+                query_norms.append(normalize_text(c))
+            if symbol_variant:
+                query_norms.append(normalize_text(symbol_variant))
+            for ar_c in self.name_resolver.arabic_fallback_candidates(query, english_phonetic=english_phonetic):
+                query_norms.append(normalize_text(ar_c))
+        query_norms = [q for q in dict.fromkeys(query_norms) if q]
+
+        results = []
+        max_depth = 3 if resolved_root == home else 4
+        for current, dirs, files in os.walk(resolved_root, followlinks=False):
+            rel_parts = Path(current).relative_to(resolved_root).parts
+            if len(rel_parts) >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in self.SKIP_DIRS]
+
+            for fname in files:
+                if fname.startswith("."):
+                    continue
+                fpath = Path(current) / fname
+                try:
+                    resolved_f = fpath.resolve()
+                    resolved_f.relative_to(home)
+                    if self.security._is_hidden(resolved_f):
+                        continue
+                    st = resolved_f.stat()
+                except (OSError, RuntimeError, ValueError):
+                    continue
+
+                if allowed_exts and resolved_f.suffix.lower() not in allowed_exts:
+                    continue
+                if min_mtime is not None and st.st_mtime < min_mtime:
+                    continue
+                if query_norms:
+                    fn_norm = normalize_text(resolved_f.name)
+                    if not any(qn in fn_norm for qn in query_norms):
+                        continue
+                results.append((st.st_mtime, resolved_f))
+
+        results.sort(key=lambda pair: pair[0], reverse=True)
+        matched_paths = [p for _, p in results[:30]]
+        if not matched_paths:
+            return False, f"No matching files found inside {resolved_root}."
+
+        if len(matched_paths) > 1:
+            self._sync_pending_candidates(matched_paths, operation="open")
+
+        lines = [f"{i}. {p}" for i, p in enumerate(matched_paths[:10], 1)]
+        return True, f"Found {len(matched_paths)} file(s) in {resolved_root}:\n" + "\n".join(lines)
+
+    def zip_items(self, source_path, destination_path=None, english_phonetic=None, symbol_variant=None, parent_folder=None):
+        if not source_path:
+            return False, "Source file or folder to compress is missing."
+
+        search_root = None
+        if parent_folder:
+            pm = self._scoped_search(target=parent_folder, max_depth=4, only_dirs=True)
+            if len(pm) == 1:
+                search_root = pm[0]
+
+        matches = self._scoped_search(
+            target=source_path,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            search_root=search_root,
+            max_depth=5,
+        )
+        if not matches:
+            return False, f"'{source_path}' not found inside Home."
+        if len(matches) > 1:
+            self._sync_pending_candidates(matches[:30], operation="open")
+            return self._format_disambiguation_prompt(source_path, self.last_search_candidates, "أضغط")
+
+        src = matches[0]
+        ok_src, resolved_src, sec_msg = self.security.validate_path_inside_home(src, must_exist=True, allow_hidden=False)
+        if not ok_src:
+            return False, sec_msg
+
+        if destination_path:
+            raw_dst = str(destination_path).strip()
+            if not raw_dst.lower().endswith(".zip"):
+                raw_dst += ".zip"
+            if self.security._looks_like_path(raw_dst):
+                dst_cand = Path(raw_dst).expanduser()
+                if not dst_cand.is_absolute():
+                    dst_cand = self._home_root() / dst_cand
+            else:
+                dst_cand = resolved_src.parent / Path(raw_dst).name
+        else:
+            dst_cand = resolved_src.parent / f"{resolved_src.stem if resolved_src.is_file() else resolved_src.name}.zip"
+
+        ok_w, resolved_dst, w_msg = self.security.validate_write_target(dst_cand, overwrite=False)
+        if not ok_w:
+            if dst_cand.exists() or dst_cand.is_symlink():
+                return self._request_voice_confirmation(
+                    f"الملف المضغوط '{dst_cand}' موجود بالفعل. هل تريدين استبداله؟",
+                    {"kind": "overwrite_zip", "src": str(resolved_src), "dst": str(dst_cand)}
+                )
+            return False, w_msg
+
+        return self._perform_zip(resolved_src, resolved_dst, overwrite=False)
+
+    def _perform_zip(self, src: Path, dst_zip: Path, overwrite=False):
+        ok_src, resolved_src, msg1 = self.security.validate_path_inside_home(src, must_exist=True, allow_hidden=False)
+        if not ok_src:
+            return False, msg1
+        ok_dst, resolved_dst, msg2 = self.security.validate_write_target(dst_zip, overwrite=overwrite)
+        if not ok_dst:
+            return False, msg2
+
+        try:
+            resolved_dst.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(resolved_dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if resolved_src.is_file():
+                    zf.write(resolved_src, arcname=resolved_src.name)
+                else:
+                    for current, dirs, files in os.walk(resolved_src, followlinks=False):
+                        dirs[:] = [d for d in dirs if not d.startswith(".")]
+                        for fname in files:
+                            if fname.startswith("."):
+                                continue
+                            fpath = Path(current) / fname
+                            if fpath.resolve() == resolved_dst:
+                                continue
+                            ok_f, rf, _ = self.security.validate_path_inside_home(fpath, must_exist=True, allow_hidden=False)
+                            if ok_f:
+                                zf.write(rf, arcname=str(rf.relative_to(resolved_src.parent)))
+            if not overwrite:
+                self._push_undo({"kind": "delete_created", "path": str(resolved_dst)})
+            return True, f"Compressed to {resolved_dst}."
+        except OSError as error:
+            return False, str(error)
+
+    def unzip_archive(self, source_path, destination_path=None, english_phonetic=None, symbol_variant=None, parent_folder=None):
+        if not source_path:
+            return False, "Archive file name is missing."
+
+        search_root = None
+        if parent_folder:
+            pm = self._scoped_search(target=parent_folder, max_depth=4, only_dirs=True)
+            if len(pm) == 1:
+                search_root = pm[0]
+
+        matches = self._scoped_search(
+            target=source_path,
+            english_phonetic=english_phonetic,
+            symbol_variant=symbol_variant,
+            search_root=search_root,
+            max_depth=5,
+            only_files=True,
+        )
+        zip_matches = [m for m in matches if m.suffix.lower() == ".zip"] or matches
+        if not zip_matches:
+            return False, f"Archive '{source_path}' not found inside Home."
+
+        archive = zip_matches[0]
+        ok_arc, resolved_arc, sec_msg = self.security.validate_path_inside_home(archive, must_exist=True, allow_hidden=False)
+        if not ok_arc:
+            return False, sec_msg
+
+        if destination_path:
+            dest_root = self._resolve_folder_path(destination_path)
+            if dest_root is None:
+                return False, "Extraction folder must be inside Home."
+        else:
+            dest_root = resolved_arc.parent / resolved_arc.stem
+
+        ok_dst, resolved_dst, dst_msg = self.security.validate_path_inside_home(dest_root, must_exist=False, allow_hidden=False)
+        if not ok_dst:
+            return False, dst_msg
+
+        try:
+            with zipfile.ZipFile(resolved_arc, "r") as zf:
+                members = zf.infolist()
+                validated = []
+                for info in members:
+                    if info.is_dir():
+                        continue
+                    ok_m, target_file, m_msg = self.security.validate_archive_member_path(resolved_dst, info.filename)
+                    if not ok_m:
+                        return False, m_msg
+                    ext_err = self.security._check_extension(target_file.name, "extracted file")
+                    if ext_err:
+                        return False, ext_err
+                    validated.append((info, target_file))
+
+                resolved_dst.mkdir(parents=True, exist_ok=True)
+                for info, target_file in validated:
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, target_file.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, length=65536)
+
+            return True, f"Extracted {len(validated)} file(s) to {resolved_dst}."
+        except (zipfile.BadZipFile, OSError) as error:
+            return False, f"Failed to extract archive: {error}"
+
+    def scaffold_folder(self, folder_name, subfolders=None, parent_target=None, preset=None, english_phonetic=None):
+        if not folder_name:
+            return False, "Folder name is missing."
+
+        presets = {
+            "project": ["src", "tests", "docs"],
+            "python": ["src", "tests", "docs"],
+            "web": ["html", "css", "js", "assets"],
+            "course": ["lectures", "labs", "assignments", "notes"],
+            "media": ["images", "videos", "audio"],
+        }
+
+        sub_list = []
+        if isinstance(subfolders, list):
+            sub_list = [str(s).strip() for s in subfolders if str(s).strip()]
+        elif isinstance(subfolders, str) and subfolders.strip():
+            sub_list = [s.strip() for s in re.split(r"[,،;]+", subfolders) if s.strip()]
+
+        if not sub_list and preset:
+            sub_list = presets.get(str(preset).strip().casefold(), ["src", "docs", "notes"])
+        if not sub_list:
+            sub_list = ["src", "docs", "notes"]
+
+        base_folder = self._resolve_folder_path(parent_target, english_phonetic=english_phonetic) if parent_target else (self.current_directory or self._home_root())
+        if base_folder is None:
+            return False, "Target folder must be inside Home."
+
+        main_folder = (base_folder / str(folder_name).strip()).resolve()
+        ok_main, resolved_main, sec_msg = self.security.validate_path_inside_home(main_folder, must_exist=False, allow_hidden=False)
+        if not ok_main:
+            return False, sec_msg
+
+        try:
+            existed = resolved_main.exists()
+            resolved_main.mkdir(parents=True, exist_ok=True)
+            created_subs = []
+            for sub in sub_list:
+                err = self.security._check_relative_part(sub, "subfolder")
+                if err:
+                    return False, err
+                sub_path = (resolved_main / sub).resolve()
+                ok_sub, resolved_sub, sub_msg = self.security.validate_path_inside_home(sub_path, must_exist=False, allow_hidden=False)
+                if not ok_sub:
+                    return False, sub_msg
+                resolved_sub.mkdir(parents=True, exist_ok=True)
+                created_subs.append(resolved_sub.name)
+
+            if not existed:
+                self._push_undo({"kind": "delete_created", "path": str(resolved_main)})
+            return True, f"Created '{resolved_main}' with subfolders: {', '.join(created_subs)}."
+        except OSError as error:
+            return False, str(error)
+
+    def organize_folder(self, target=None, extension=None, english_phonetic=None):
+        """Organize files inside target folder (or current directory) into extension-named folders."""
+        home = self._home_root()
+        if target:
+            matches = self._scoped_search(target=target, english_phonetic=english_phonetic, max_depth=5, only_dirs=True)
+            if not matches:
+                return False, f"Folder '{target}' not found inside Home."
+            if len(matches) > 1:
+                self._sync_pending_candidates(matches[:30], operation="open")
+                return self._format_disambiguation_prompt(target, self.last_search_candidates, "أنظم")
+            folder = matches[0]
+        else:
+            folder = self.current_directory or home
+            if folder == home:
+                return "clarification", "Which folder inside Home would you like me to organize?"
+
+        ok, resolved_dir, sec_msg = self.security.validate_path_inside_home(folder, must_exist=True, allow_hidden=False)
+        if not ok or not resolved_dir.is_dir():
+            return False, sec_msg or "Target must be an existing folder inside Home."
+
+        only_ext = None
+        if extension:
+            e = str(extension).strip().casefold()
+            only_ext = e if e.startswith(".") else f".{e}"
+
+        moves = []
+        try:
+            for item in sorted(resolved_dir.iterdir()):
+                if item.name.startswith(".") or item.is_dir() or item.is_symlink():
+                    continue
+                suffix = item.suffix.lower()
+                if only_ext and suffix != only_ext:
+                    continue
+                bucket_name = suffix.lstrip(".") if suffix else "other"
+                bucket_dir = resolved_dir / bucket_name
+                bucket_dir.mkdir(exist_ok=True)
+                dest = bucket_dir / item.name
+                counter = 1
+                while dest.exists() or dest.is_symlink():
+                    dest = bucket_dir / f"{item.stem}_{counter}{item.suffix}"
+                    counter += 1
+                shutil.move(str(item), str(dest))
+                moves.append((str(item), str(dest)))
+        except OSError as error:
+            return False, str(error)
+
+        if not moves:
+            return True, f"No matching files to organize in {resolved_dir}."
+
+        self._push_undo({"kind": "organize", "moves": moves})
+        return True, f"Organized {len(moves)} file(s) by extension inside {resolved_dir}."
+
+    def find_duplicates(self, target=None, english_phonetic=None):
+        """Scan a folder inside Home by content hash, list duplicates, and ask confirmation before Trashing copies."""
+        home = self._home_root()
+        if target:
+            matches = self._scoped_search(target=target, english_phonetic=english_phonetic, max_depth=5, only_dirs=True)
+            if not matches:
+                return False, f"Folder '{target}' not found inside Home."
+            folder = matches[0]
+        else:
+            folder = self.current_directory or home
+
+        ok, resolved_root, sec_msg = self.security.validate_path_inside_home(folder, must_exist=True, allow_hidden=False)
+        if not ok or not resolved_root.is_dir():
+            return False, sec_msg or "Target must be a folder inside Home."
+
+        size_groups = {}
+        max_depth = 3 if resolved_root == home else 5
+        for current, dirs, files in os.walk(resolved_root, followlinks=False):
+            rel_parts = Path(current).relative_to(resolved_root).parts
+            if len(rel_parts) >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in self.SKIP_DIRS]
+            for fname in files:
+                if fname.startswith("."):
+                    continue
+                fpath = Path(current) / fname
+                try:
+                    rf = fpath.resolve()
+                    rf.relative_to(home)
+                    if self.security._is_hidden(rf) or not rf.is_file():
+                        continue
+                    size = rf.stat().st_size
+                    size_groups.setdefault(size, []).append(rf)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+
+        hash_groups = {}
+        for size, paths in size_groups.items():
+            if len(paths) < 2:
+                continue
+            for p in paths:
+                try:
+                    h = hashlib.sha256()
+                    with p.open("rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    digest = h.hexdigest()
+                    hash_groups.setdefault((size, digest), []).append(p)
+                except OSError:
+                    continue
+
+        dup_groups = [sorted(ps, key=lambda x: (len(x.parts), str(x))) for ps in hash_groups.values() if len(ps) >= 2]
+        if not dup_groups:
+            return True, f"No duplicate files found inside {resolved_root}."
+
+        lines = []
+        copies_to_trash = []
+        for idx, grp in enumerate(dup_groups[:15], 1):
+            keeper, copies = grp[0], grp[1:]
+            copies_to_trash.extend(str(c) for c in copies)
+            lines.append(f"{idx}. Keep: {keeper}\n   Duplicates: {', '.join(str(c) for c in copies)}")
+
+        for grp in dup_groups[15:]:
+            copies_to_trash.extend(str(c) for c in grp[1:])
+
+        listing = "\n".join(lines)
+        question = (
+            f"Found {len(copies_to_trash)} duplicate copy/copies across {len(dup_groups)} group(s):\n"
+            f"{listing}\n\n"
+            f"Move the {len(copies_to_trash)} duplicate copies to Trash? (confirm / cancel)"
+        )
+        return self._request_voice_confirmation(question, {"kind": "trash_duplicates", "paths": copies_to_trash})
+
+    def _perform_trash_duplicates(self, paths):
+        trashed = 0
+        for raw in paths:
+            ok, resolved, _ = self.security.validate_delete_target(raw)
+            if ok:
+                try:
+                    self._move_to_managed_trash(resolved)
+                    trashed += 1
+                except OSError:
+                    pass
+        return True, f"Moved {trashed} duplicate file(s) to Trash."
