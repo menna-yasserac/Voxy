@@ -6,7 +6,48 @@ from groq import Groq
 
 from audio_service_AI import clean_text, detect_language
 from command_cache import CommandCache, autocorrect_command, normalize_command_text
-from name_resolver import normalize_spoken_math, normalize_spoken_numbers
+from name_resolver import normalize_spoken_math
+try:
+    from name_resolver import normalize_spoken_numbers
+except ImportError:
+    _FALLBACK_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+    _FALLBACK_SPOKEN_NUMS = {
+        "صفر": "0", "zero": "0",
+        "واحد": "1", "واحدة": "1", "one": "1",
+        "اتنين": "2", "اثنين": "2", "two": "2",
+        "تلاتة": "3", "ثلاثة": "3", "تلاته": "3", "ثلاثه": "3", "three": "3",
+        "اربعة": "4", "أربعة": "4", "اربعه": "4", "four": "4",
+        "خمسة": "5", "خمسه": "5", "five": "5",
+        "ستة": "6", "سته": "6", "six": "6",
+        "سبعة": "7", "سبعه": "7", "seven": "7",
+        "تمانية": "8", "ثمانية": "8", "تمانيه": "8", "eight": "8",
+        "تسعة": "9", "تسعه": "9", "nine": "9",
+        "عشرة": "10", "عشره": "10", "ten": "10",
+        "حداشر": "11", "أحد عشر": "11", "eleven": "11",
+        "اتناشر": "12", "اثنا عشر": "12", "twelve": "12",
+        "تلتاشر": "13", "ثلاثة عشر": "13", "thirteen": "13",
+        "اربعتاشر": "14", "أربعة عشر": "14", "fourteen": "14",
+        "خمستاشر": "15", "خمسة عشر": "15", "fifteen": "15",
+        "ستاشر": "16", "ستة عشر": "16", "sixteen": "16",
+        "سبعتاشر": "17", "سبعة عشر": "17", "seventeen": "17",
+        "تمنتاشر": "18", "ثمانية عشر": "18", "eighteen": "18",
+        "تسعتاشر": "19", "تسعة عشر": "19", "nineteen": "19",
+        "عشرين": "20", "عشرون": "20", "twenty": "20",
+        "تلاتين": "30", "ثلاثين": "30", "thirty": "30",
+        "اربعين": "40", "أربعين": "40", "forty": "40",
+        "خمسين": "50", "fifty": "50",
+        "ستين": "60", "sixty": "60",
+        "سبعين": "70", "seventy": "70",
+        "تمانين": "80", "ثمانين": "80", "eighty": "80",
+        "تسعين": "90", "ninety": "90",
+        "مية": "100", "مئة": "100", "مائة": "100", "hundred": "100",
+    }
+
+    def normalize_spoken_numbers(text: str) -> str:
+        s = str(text or "").translate(_FALLBACK_AR_DIGITS)
+        tokens = s.split()
+        out = [_FALLBACK_SPOKEN_NUMS.get(tok.lower(), tok) for tok in tokens]
+        return " ".join(out)
 
 
 SYSTEM_PROMPT = """You are Voxy, the natural-language command understanding engine of an Ubuntu Linux desktop voice assistant.
@@ -69,7 +110,11 @@ D. FILES & FOLDERS (STRICTLY INSIDE HOME):
 - `open_local_file`, `list_directory`, `create_structure`, `start_dictation`, `delete_item`, `trash_item`, `restore_item`, `list_trash`, `empty_trash`, `rename_item`.
 - `copy_item` / `move_item`:
   - For a specific file/folder: `source_path`, `destination_path`, optional `parent_folder`.
-  - When copying/moving files by extension or category (e.g., "جمع كل الفايلز اللي بامتداد PY وحطها في فولدر PY Extension", "اعمل نسخة من الفايلز اللي بامتداد PY", "انقل كل ملفات pdf إلى ..."): ALWAYS set `"extension": ".py"` (or `".pdf"`, `"images"`, etc.) and leave `"source_path": null` (unless a source folder is named). NEVER put `"*.py"` in `source_path`.
+  - IMPORTANT: Folder/file names that include the word "Extension" (e.g., "PY Extension", "TXT Extension", "PDF Extension") are literal folder/file NAMES -> put them in `source_path`/`target` and leave `extension: null`.
+  - When copying/moving files BY extension or category (e.g., "جمع كل الفايلز اللي بامتداد PY وحطها في فولدر PY Extension", "انقل كل ملفات pdf إلى ..."): set `"extension": ".py"` (or `".pdf"`, `"images"`, etc.) and leave `"source_path": null` (unless a source folder is named). NEVER put `"*.py"` in `source_path`.
+  - When copying identical/duplicate files into a folder (e.g., "اعمل نسخة من الملفات اللي محتواها متطابق وحطها في فولدر identical"): set `"source_path": "duplicates_content"` (or `"duplicates_name"`), `"destination_path": "identical"`, `"mode": "content"`.
+- `rename_item`: "غير اسم X لـ Y" or "غير اسم X وخليه Y" MUST be ONE `rename_item` action with `target: "X"` and `new_name: "Y"`.
+- `edit_text_file` vs `create_structure`: "اكتب في فايل X <نص>" -> `edit_text_file` (`target: "X"`, `text: "<نص>"`). If creating multiple files and writing to all of them, emit `create_structure` + `edit_text_file` for each.
 - `find_largest_files`: optional `parent_folder`, `amount` = exact integer requested (default 10). If the user ALSO asks where the largest file is located ("أكبر ملف عندي موجود فين" / "أكبر ملف إيه الباث بتاعه"), set `"mode": "with_path"` and `"amount": 1` (unless another count is given).
 - `locate_file`: Whenever the user asks where a file/folder is or what its path is ("موجود فين", "مكانه فين", "في أنهي فولدر", "إيه مساره", "إيه الباث بتاعه", "where is ...") -> optional `target` (leave null if referring to the previously discussed file).
 - `find_duplicates`: Whenever the user asks for duplicate/similar files:
@@ -129,9 +174,11 @@ _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\u
 class CommandUnderstanding:
 
     _CONFIRM_WORDS = {
-        "yes", "yeah", "yep", "sure", "confirm", "ok", "okay", "approve",
-        "آه", "اه", "ايوه", "أيوه", "موافقة", "موافقه", "موافق", "موفق", "موفقه",
-        "تمام", "اكيد", "أكيد", "ماشي", "نفذ", "امسحه", "امسحيه", "دوس", "اضغط",
+        "yes", "yeah", "yep", "sure", "confirm", "ok", "okay", "approve", "proceed",
+        "آه", "اه", "ايوه", "أيوه", "ايو", "ايوة", "أيوة", "نعم", "موافقة", "موافقه", "موافق", "موفق", "موفقه",
+        "تمام", "اكيد", "أكيد", "ماشي", "نفذ", "نفذي", "بالضبط", "طبعا", "طبعاً",
+        "متأكد", "متأكدة", "متاكد", "متاكدة",
+        "امسح", "امسحه", "امسحها", "امسحهم", "امسحوا", "انسحهم", "امسحيه", "دوس", "اضغط",
         "ايه موافقة", "ايوه موافقة", "اه موافق", "اه موافقة"
     }
     _CANCEL_WORDS = {
@@ -810,6 +857,8 @@ class CommandUnderstanding:
             for action in raw_actions
             if isinstance(action, dict)
         ]
+        if normalized.get("intent") == "confirm_action" and not normalized.get("action"):
+            normalized["action"] = "confirm"
         return normalized
 
     def _apply_video_context(self, result):

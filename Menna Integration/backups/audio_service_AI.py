@@ -31,13 +31,13 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 CHUNK_DURATION = 0.08
 
-SILENCE_DURATION = float(os.environ.get("VOXY_SILENCE_DURATION", "1.0"))
+SILENCE_DURATION = float(os.environ.get("VOXY_SILENCE_DURATION", "1.6"))
 MAX_RECORDING = 25
 START_TIMEOUT = 15
 CALIBRATION_DURATION = 0.25
 
-MIN_THRESHOLD = 0.006
-NOISE_MULTIPLIER = 2.8
+MIN_THRESHOLD = 0.0045
+NOISE_MULTIPLIER = 2.1
 
 CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION)
 SILENCE_LIMIT = max(4, int(SILENCE_DURATION / CHUNK_DURATION))
@@ -77,7 +77,7 @@ def _get_groq_client():
         if _groq_client_singleton is None:
             _groq_client_singleton = Groq(
                 api_key=api_key,
-                timeout=5.0,
+                timeout=6.0,
                 max_retries=1,
             )
         return _groq_client_singleton
@@ -297,7 +297,6 @@ class EdgeTTSProvider(TTSProvider):
         except ImportError as error:
             raise ProviderUnavailable("edge-tts is not installed. Run: pip install edge-tts") from error
 
-        # Pure English -> English voice; Arabic or Mixed -> Arabic voice (1 single fast request)
         voice = self.select_voice("en" if lang == "en" else "ar")
         return self._fetch(text, voice, rate)
 
@@ -455,7 +454,6 @@ class VoiceFeedback:
 
     def _speak_kind(self, kind, text, context):
         try:
-            # If user's context OR response text has Arabic -> strictly Arabic; else English
             ctx_lang = detect_predominant_language(context, fallback=None)
             if text:
                 txt_lang = detect_predominant_language(text, fallback=ctx_lang or self._last_lang)
@@ -483,7 +481,6 @@ class VoiceFeedback:
         if not cleaned:
             return False
 
-        # Strict rule: any Arabic -> 'ar' ONLY; pure English -> 'en' ONLY
         if _AR.search(cleaned):
             effective_lang = "ar"
         elif lang in ("ar", "en"):
@@ -859,7 +856,7 @@ def record_audio_buffer(status_callback=None, start_timeout=None, device=None, s
 
     recording = np.concatenate(chunks)
     peak = float(np.max(np.abs(recording))) if len(recording) else 0.0
-    if len(recording) < int(SAMPLE_RATE * 0.35) or get_volume(recording) < MIN_THRESHOLD or peak < 0.018:
+    if len(recording) < int(SAMPLE_RATE * 0.35) or get_volume(recording) < MIN_THRESHOLD or peak < 0.015:
         if start_timeout is not None:
             raise TimeoutError("FOLLOWUP_IDLE_TIMEOUT")
         raise ValueError("No clear speech detected. Check your microphone and try again.")
@@ -892,7 +889,8 @@ def transcribe_audio(audio_source, status_callback=None):
 
     bias_prompt = (
         "Voxy, OS, PDF, CV, Firefox, Downloads, Documents, Desktop, Home, Calculator, Notepad, "
-        "افتح، اقفل، امسح، انسخ، انقل، غير اسم، اعمل فولدر، اعمل ملف، الغي، وقف، الأول، التاني."
+        "افتح، اقفل، امسح، انسخ، انقل، غير اسم، اعمل فولدر، اعمل ملف، الغي، وقف، الأول، التاني، "
+        "ناقص، زائد، في، على، كام، 50 ناقص 10."
     )
 
     try:

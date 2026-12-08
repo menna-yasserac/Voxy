@@ -44,6 +44,7 @@ _CORE_COMMAND_WORDS = {
     "الحاسبة", "الكالكوليتر", "نوتباد", "النوتباد", "ناقص", "نقص", "زائد", "على", "في",
     "موجود", "فين", "مكانه", "مساره", "الباث", "متكررة", "متشابهة", "محتوى",
     "سلة", "المهملات", "داونلودز", "دوكيومنتس", "ديسكتوب", "هوم",
+    "كام", "كم", "ايه", "إيه", "ازاي", "اللي", "بتساوي", "يساوي", "تساوي", "طيب",
     "open", "close", "switch", "scroll", "volume", "mute", "unmute",
     "search", "create", "folder", "file", "delete", "trash", "restore",
     "rename", "copy", "move", "time", "date", "temperature", "weather",
@@ -194,9 +195,9 @@ def _best_vocab_match(
     token: str,
     vocab: set[str],
     phonetic_map: dict[str, list[str]],
-    threshold: float = 0.82,
+    threshold: float = 0.84,
 ) -> str | None:
-    if len(token) < 3 or token.isdigit() or token in vocab:
+    if len(token) < 4 or token.isdigit() or token in vocab:
         return None
 
     t_len = len(token)
@@ -206,9 +207,9 @@ def _best_vocab_match(
     pkey = _phonetic_key(token)
     if pkey and pkey in phonetic_map:
         for cand in phonetic_map[pkey]:
-            if abs(len(cand) - t_len) <= 3:
+            if abs(len(cand) - t_len) <= 2:
                 score = difflib.SequenceMatcher(None, token, cand).ratio()
-                if score >= 0.72 and score > best_score - 0.08:
+                if score >= 0.78 and score > best_score - 0.05:
                     best_score = max(best_score, score)
                     best_word = cand
         if best_word:
@@ -217,7 +218,7 @@ def _best_vocab_match(
     for cand in vocab:
         if abs(len(cand) - t_len) > 2:
             continue
-        if cand[0] != token[0] and len(token) <= 4:
+        if cand[0] != token[0] and len(token) <= 5:
             continue
         score = difflib.SequenceMatcher(None, token, cand).ratio()
         if score > best_score:
@@ -296,7 +297,7 @@ def autocorrect_command(
         core = tok[len(lead): len(tok) - len(trail) if trail else len(tok)]
 
         norm_core = _clean_vocab_token(core)
-        if not norm_core or norm_core in vocab or len(norm_core) < 3 or norm_core.isdigit():
+        if not norm_core or norm_core in vocab or len(norm_core) < 4 or norm_core.isdigit():
             out_tokens.append(tok)
             continue
 
@@ -305,13 +306,13 @@ def autocorrect_command(
             stem_raw, ext_raw = ext_match.group(1), ext_match.group(2)
             stem_norm = _clean_vocab_token(stem_raw)
             if stem_norm and stem_norm not in vocab:
-                match_stem = _best_vocab_match(stem_norm, vocab, phonetic_map, threshold=0.80)
+                match_stem = _best_vocab_match(stem_norm, vocab, phonetic_map, threshold=0.82)
                 if match_stem and match_stem != stem_norm:
                     out_tokens.append(f"{lead}{match_stem}{ext_raw}{trail}")
                     changed = True
                     continue
 
-        match = _best_vocab_match(norm_core, vocab, phonetic_map, threshold=0.82)
+        match = _best_vocab_match(norm_core, vocab, phonetic_map, threshold=0.84)
         if match and match != norm_core:
             out_tokens.append(f"{lead}{match}{trail}")
             changed = True

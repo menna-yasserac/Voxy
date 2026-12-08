@@ -329,13 +329,16 @@ class LinuxExecutor:
     def _shorten_paths_for_speech(text: str) -> str:
         if not text:
             return ""
+        s = re.sub(r"(?:\n|\s+)(?:Path|المسار)\s*:[^\n]*", "", str(text), flags=re.IGNORECASE)
+        s = re.sub(r"\(\s*(?:/[^\n\)]+){2,}\s*\)", "", s)
 
         def _repl(match):
             raw_p = match.group(0).rstrip(".,;:!?)\"'")
             p = Path(raw_p)
             return p.name or raw_p
 
-        return re.sub(r"(?:/[^\s\n\[\]\"']+){2,}", _repl, str(text))
+        s = re.sub(r"(?:/[^\s\n\[\]\"']+){2,}", _repl, s)
+        return re.sub(r"\s+", " ", s).strip()
 
     @staticmethod
     def _sep_agnostic(name: str) -> str:
@@ -1572,10 +1575,10 @@ class LinuxExecutor:
             "set_volume": lambda: self.set_volume(data.get("value", 50)),
             "mute": lambda: self.mute(True),
             "unmute": lambda: self.mute(False),
-            "create_structure": lambda: self.create_structure(data.get("folder_name"), data.get("file_name"), data.get("content", ""), target, english_phonetic=phonetic),
+            "create_structure": lambda: self.create_structure(data.get("folder_name"), data.get("file_name"), data.get("content", ""), target, english_phonetic=phonetic, mode=mode, parent_folder=data.get("parent_folder")),
             "start_dictation": lambda: self.start_dictation_session(file_name=data.get("file_name") or target, parent_folder=data.get("parent_folder"), initial_content=data.get("content") or data.get("text") or "", english_phonetic=phonetic, symbol_variant=symbol_variant, lang=lang, raw_utterance=raw_utterance),
-            "delete_item": lambda: self.delete_item(data.get("file_name") or data.get("folder_name") or target, confirm_callback, english_phonetic=phonetic, symbol_variant=symbol_variant, permanent=bool(data.get("permanent", False)), lang=lang, mode=mode, raw_utterance=raw_utterance),
-            "trash_item": lambda: self.delete_item(data.get("file_name") or data.get("folder_name") or target, confirm_callback, english_phonetic=phonetic, symbol_variant=symbol_variant, permanent=False, lang=lang, mode=mode, raw_utterance=raw_utterance),
+            "delete_item": lambda: self.delete_item(data.get("file_name") or data.get("folder_name") or target, confirm_callback, english_phonetic=phonetic, symbol_variant=symbol_variant, permanent=bool(data.get("permanent", False)), lang=lang, mode=mode, raw_utterance=raw_utterance, extension=data.get("extension"), parent_folder=data.get("parent_folder")),
+            "trash_item": lambda: self.delete_item(data.get("file_name") or data.get("folder_name") or target, confirm_callback, english_phonetic=phonetic, symbol_variant=symbol_variant, permanent=False, lang=lang, mode=mode, raw_utterance=raw_utterance, extension=data.get("extension"), parent_folder=data.get("parent_folder")),
             "restore_item": lambda: self.restore_item(data.get("file_name") or data.get("folder_name") or target, destination_path=data.get("destination_path"), english_phonetic=phonetic, symbol_variant=symbol_variant),
             "list_trash": lambda: self.list_trash(),
             "empty_trash": lambda: self.empty_trash(),
@@ -1653,7 +1656,8 @@ class LinuxExecutor:
                 return True, "تم إلغاء الاختيار."
             return False, "لا يوجد طلب معلق بانتظار التأكيد حالياً."
 
-        if str(decision or "").lower() != "confirm":
+        dec_norm = str(decision or "").strip().lower()
+        if dec_norm in ("cancel", "no", "false", "refuse", "reject", "لا", "لأ", "الغي", "ألغي", "إلغاء", "الغاء", "بلاش"):
             return True, "تم إلغاء العملية."
 
         kind = payload.get("kind")
@@ -3131,11 +3135,45 @@ class LinuxExecutor:
             return self._open_path_with_xdg(self.current_directory)
         return self.browser_key("Alt+Left")
 
-    def delete_item(self, target, confirm_callback=None, english_phonetic=None, symbol_variant=None, permanent=False, lang="en", mode=None, raw_utterance=""):
-        if not target:
-            return False, "Target is missing."
+    def delete_item(self, target, confirm_callback=None, english_phonetic=None, symbol_variant=None, permanent=False, lang="en", mode=None, raw_utterance="", extension=None, parent_folder=None):
         self.delete_batch = None
         self._sync_pending_candidates([])
+        ext_filter = _resolve_extension_filter(extension)
+        if ext_filter:
+            scan_dir = None
+            folder_q = parent_folder or target
+            if folder_q:
+                fm = self._scoped_search(target=folder_q, english_phonetic=english_phonetic, max_depth=4, only_dirs=True, raw_utterance=raw_utterance)
+                if len(fm) == 1:
+                    scan_dir = fm[0]
+            if scan_dir is None:
+                scan_dir = self._home_root()
+            files = self._collect_files_by_extension_in_dir(scan_dir, ext_filter)
+            if not files:
+                return False, (f"مفيش ملفات بالامتداد المطلوب في {scan_dir.name}." if lang == "ar" else f"No matching files found in {scan_dir.name}.")
+            safe_paths = []
+            for fp in files:
+                ok_d, res_d, _ = self.security.validate_delete_target(fp)
+                if ok_d:
+                    safe_paths.append(res_d)
+            if not safe_paths:
+                return False, ("مفيش ملفات قابلة للحذف في المجلد ده." if lang == "ar" else "No deletable matching files found.")
+            preview = "\n".join(f"{i}. {p}" for i, p in enumerate(safe_paths[:15], 1))
+            if len(safe_paths) > 15:
+                preview += f"\n... (+{len(safe_paths) - 15})"
+            q = (
+                f"متأكدة إنك عايزة تمسحي {len(safe_paths)} ملف من {scan_dir.name}؟\n{preview}"
+                if lang == "ar"
+                else f"Are you sure you want to delete {len(safe_paths)} matching file(s) from {scan_dir.name}?\n{preview}"
+            )
+            sp = (
+                f"متأكدة إنك عايزة تمسحي {len(safe_paths)} ملف من {scan_dir.name}؟"
+                if lang == "ar"
+                else f"Are you sure you want to delete {len(safe_paths)} matching file(s) from {scan_dir.name}?"
+            )
+            return self._request_voice_confirmation(q, {"kind": "delete_many", "paths": [str(p) for p in safe_paths], "permanent": bool(permanent)}, spoken_summary=sp)
+        if not target:
+            return False, "Target is missing."
         only_dirs, only_files = _resolve_item_type_flags(mode=mode)
         matches = self._scoped_search(target=target, english_phonetic=english_phonetic, symbol_variant=symbol_variant, max_depth=5, only_dirs=only_dirs, only_files=only_files, raw_utterance=raw_utterance)
         if not matches:
@@ -3598,6 +3636,15 @@ class LinuxExecutor:
                 return False, (f"مفيش ملفات مطابقة في {src_folder.name}." if lang == "ar" else f"No matching files found in {src_folder.name}.")
             return self._batch_move_files(files, destination_path, lang=lang)
 
+        if (
+            str(source_path or "").strip().lower() in ("duplicates", "duplicates_content", "duplicates_name", "identical")
+            or str(mode or "").strip().lower() == "content"
+        ):
+            cmp_mode = "name" if str(source_path or "").strip().lower() == "duplicates_name" else "content"
+            dup_files = self._collect_duplicate_files_for_copy(mode=cmp_mode)
+            if not dup_files:
+                return False, ("مفيش ملفات متطابقة للنسخ." if lang == "ar" else "No duplicate files found to copy.")
+            return self._batch_copy_files(dup_files, destination_path, lang=lang)
         if not source_path:
             return False, "Source or destination path is missing."
         search_root = None
@@ -4056,7 +4103,13 @@ class LinuxExecutor:
         resolved.write_text(str(content or ""), encoding="utf-8")
         return True, f"Created file: {resolved.name}\nPath: {resolved}"
 
-    def create_structure(self, folder_name=None, file_name=None, content="", target=None, english_phonetic=None):
+    def create_structure(self, folder_name=None, file_name=None, content="", target=None, english_phonetic=None, mode=None, parent_folder=None):
+        if str(mode or "").strip().lower() in ("file", "ملف", "فايل") and not file_name:
+            cand_file = target or folder_name
+            if cand_file:
+                file_name = str(cand_file).strip()
+                folder_name = None
+                target = parent_folder
         home = self._home_root()
         try:
             base_folder = self._resolve_folder_path(target, english_phonetic=english_phonetic, default_to_home=True) if (target and str(target).strip().casefold() not in ("default", "افتراضي", "الافتراضي")) else home
@@ -4852,6 +4905,50 @@ class LinuxExecutor:
         stem = re.sub(r"(?:[\s_\-]*(?:\(\d+\)|copy|نسخة|v\d+|final|edited|new|\d+))+$", "", stem)
         stem = re.sub(r"[\s_\-]+", "", stem)
         return stem or Path(name).stem.casefold()
+
+    def _collect_duplicate_files_for_copy(self, mode="content") -> list[Path]:
+        home = self._home_root()
+        all_files: list[Path] = []
+        for current, dirs, files in os.walk(home, followlinks=False):
+            if len(Path(current).relative_to(home).parts) >= 4:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in self.SKIP_DIRS]
+            for fname in files:
+                if fname.startswith("."):
+                    continue
+                fp = Path(current) / fname
+                try:
+                    if fp.is_file() and not fp.is_symlink() and not self.security._is_hidden(fp.resolve()):
+                        all_files.append(fp.resolve())
+                except OSError:
+                    continue
+        if mode == "name":
+            by_norm: dict[str, list[Path]] = {}
+            for fp in all_files:
+                k = self._normalize_similar_filename(fp.name)
+                if len(k) >= 2:
+                    by_norm.setdefault(k, []).append(fp)
+            return [p for g in by_norm.values() if len(g) > 1 for p in g]
+        by_size: dict[int, list[Path]] = {}
+        for fp in all_files:
+            try:
+                sz = fp.stat().st_size
+            except OSError:
+                continue
+            if sz > 0:
+                by_size.setdefault(sz, []).append(fp)
+        by_hash: dict[str, list[Path]] = {}
+        for sz, group in by_size.items():
+            if len(group) < 2:
+                continue
+            for fp in group:
+                try:
+                    h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    by_hash.setdefault(h, []).append(fp)
+                except OSError:
+                    continue
+        return [p for g in by_hash.values() if len(g) > 1 for p in g]
 
     def find_duplicates(self, target=None, mode="content", action=None, english_phonetic=None, lang="ar", raw_utterance=""):
         if target and str(target).strip().casefold() in ("files", "file", "ملفات", "فايلات", "الملفات", "الفايلات", "جهاز", "الجهاز", "system", "device"):

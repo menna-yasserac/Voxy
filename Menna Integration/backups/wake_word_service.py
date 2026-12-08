@@ -11,8 +11,8 @@ class WakeWordService:
 
     SAMPLE_RATE = 16000
     CHUNK_SIZE = 1280
-    THRESHOLD = float(os.environ.get("VOXY_WAKE_THRESHOLD", "0.42"))
-    MIC_GAIN = float(os.environ.get("VOXY_WAKE_GAIN", "1.8"))
+    THRESHOLD = float(os.environ.get("VOXY_WAKE_THRESHOLD", "0.30"))
+    MIC_GAIN = float(os.environ.get("VOXY_WAKE_GAIN", "2.4"))
 
     def __init__(self, on_wake):
         self.on_wake = on_wake
