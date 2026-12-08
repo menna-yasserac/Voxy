@@ -5,8 +5,10 @@ plugged into ``ALIAS_MAP`` or the transliteration tables without touching
 the File Manager executor logic.
 """
 
+import difflib
 import re
 import unicodedata
+from pathlib import Path
 
 
 _ARABIC_MARKS = re.compile(
@@ -144,11 +146,10 @@ def _parse_number_span(tokens: list[str], start: int) -> tuple[str | None, int]:
         return None, start
 
     first_norm = _norm_num_token(tokens[start])
-    # Skip standalone "and"/"و" or "a"/"an" unless followed by scale ("a hundred", "a thousand")
     if first_norm in ("and", "و"):
         return None, start
     if first_norm in ("a", "an"):
-        if start + 1 >= n or _norm_num_token(tokens[start + 1]) not in (_EN_SCALES):
+        if start + 1 >= n or _norm_num_token(tokens[start + 1]) not in _EN_SCALES:
             return None, start
 
     total = 0
@@ -160,7 +161,6 @@ def _parse_number_span(tokens: list[str], start: int) -> tuple[str | None, int]:
     while i < n:
         tok = _norm_num_token(tokens[i])
 
-        # Connectors inside compound numbers ("twenty and five", "خمسة وعشرين")
         if tok in ("and", "و"):
             if not saw_number or i + 1 >= n:
                 break
@@ -178,7 +178,6 @@ def _parse_number_span(tokens: list[str], start: int) -> tuple[str | None, int]:
                 break
             break
 
-        # Decimal point word ("point" / "dot" / "بوينت" / "فاصلة")
         if tok in ("point", "dot", "بوينت", "فاصله", "نقطه") and saw_number and decimal_digits is None:
             j = i + 1
             frac_parts = []
@@ -200,14 +199,12 @@ def _parse_number_span(tokens: list[str], start: int) -> tuple[str | None, int]:
                 i = j
             break
 
-        # Arabic two-word teens ("احد عشر", "ثلاثة عشر", ...)
         if i + 1 < n and _norm_num_token(tokens[i + 1]) in ("عشر", "عشره") and tok in _AR_UNITS and 1 <= _AR_UNITS[tok] <= 9:
             current += 10 + _AR_UNITS[tok]
             saw_number = True
             i += 2
             continue
 
-        # Arabic compound "3 آلاف" / "5 ملايين"
         if tok in _EN_UNITS:
             if tok in ("a", "an") and (i + 1 >= n or _norm_num_token(tokens[i + 1]) not in _EN_SCALES):
                 break
@@ -256,7 +253,6 @@ def _parse_number_span(tokens: list[str], start: int) -> tuple[str | None, int]:
             saw_number = True
             i += 1
         elif tok.isdigit() and not saw_number:
-            # Pure digits at start followed by scale (e.g. "5 آلاف", "2 thousand")
             if i + 1 < n and _norm_num_token(tokens[i + 1]) in (set(_EN_SCALES) | set(_AR_SCALES)):
                 current += int(tok)
                 saw_number = True
@@ -280,14 +276,12 @@ def words_to_numbers(text: str) -> str:
     if not text:
         return ""
     raw = str(text).translate(_EASTERN_DIGITS)
-    # Split hyphenated English compound numbers like "twenty-five"
     raw = re.sub(
         r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)-([a-zA-Z]+)\b",
         r"\1 \2",
         raw,
         flags=re.IGNORECASE,
     )
-    # Separate math operators glued to words/digits while preserving words
     raw = re.sub(r"([+\-*/=^()√%×÷])", r" \1 ", raw)
     tokens = _split_attached_wa(raw.split())
     out = []
@@ -303,8 +297,12 @@ def words_to_numbers(text: str) -> str:
     return " ".join(out)
 
 
+def normalize_spoken_numbers(text: str) -> str:
+    """Alias for converting spoken Arabic/English number words to digits."""
+    return words_to_numbers(text)
+
+
 _SPOKEN_MATH_PATTERNS = [
-    # Powers and roots (higher precedence)
     (re.compile(r"\b(?:square\s+root\s+of|square\s+root)\b", re.IGNORECASE), "√"),
     (re.compile(r"\b(?:الجذر\s+التربيعي\s+لـ?|جذر)\b", re.IGNORECASE), "√"),
     (re.compile(r"\b(?:to\s+the\s+power\s+of|power\s+of|raised\s+to)\b", re.IGNORECASE), "^"),
@@ -314,7 +312,6 @@ _SPOKEN_MATH_PATTERNS = [
     (re.compile(r"\b(?:cubed)\b", re.IGNORECASE), "^3"),
     (re.compile(r"\b(?:تكعيب|مكعب|أس\s+تلاتة|اس\s+تلاتة|أس\s+ثلاثة|اس\s+3|أس\s+3)\b", re.IGNORECASE), "^3"),
 
-    # Multiplied by / divided by (restrict common Arabic prepositions "في"/"على"/"over" to math contexts)
     (re.compile(r"\b(?:multiplied\s+by|times)\b", re.IGNORECASE), "*"),
     (re.compile(r"(?<=[0-9\)\]])\s*[xX×]\s*(?=[0-9\(\[√\-])"), " * "),
     (re.compile(r"\b(?:مضروب\s+في|مضروبة\s+في|تايمز|ضرب)\b", re.IGNORECASE), "*"),
@@ -325,24 +322,20 @@ _SPOKEN_MATH_PATTERNS = [
     (re.compile(r"\b(?:مقسوم\s+على|مقسوم\s+علي|مقسومة\s+على|مقسومة\s+علي|قسمة|على|علي)\b(?=[\s0-9\(])", re.IGNORECASE), "/"),
     (re.compile(r"(?<=[0-9\u0660-\u0669a-zA-Z\)\]])\s+(?:على|علي)\s+(?=[0-9\u0660-\u0669a-zA-Z\(\[√])", re.IGNORECASE), "/"),
 
-    # Not equal / Equals
     (re.compile(r"\b(?:not\s+equal\s+to|not\s+equal|does\s+not\s+equal)\b", re.IGNORECASE), "!="),
     (re.compile(r"\b(?:لا\s+يساوي|مش\s+بيساوي|مش\s+يساوي)\b", re.IGNORECASE), "!="),
     (re.compile(r"\b(?:equals|equal\s+to|equal)\b", re.IGNORECASE), "="),
     (re.compile(r"\b(?:يساوي|تساوي|بيساوي|بتساوي)\b", re.IGNORECASE), "="),
 
-    # Plus / Minus / Negative
     (re.compile(r"\b(?:plus)\b", re.IGNORECASE), "+"),
     (re.compile(r"(?<=[0-9\u0660-\u0669a-zA-Z\)\]])\s+add\s+(?=[0-9\u0660-\u0669a-zA-Z\(\[√])", re.IGNORECASE), "+"),
     (re.compile(r"\b(?:زائد|زايد|بلس)\b", re.IGNORECASE), "+"),
     (re.compile(r"\b(?:minus|subtract)\b", re.IGNORECASE), "-"),
-    (re.compile(r"\b(?:ناقص|طرح|ماينس|سالب)\b", re.IGNORECASE), "-"),
+    (re.compile(r"\b(?:ناقص|نقص|ناقصة|طرح|ماينس|ماينص|سالب)\b", re.IGNORECASE), "-"),
 
-    # Parentheses
     (re.compile(r"\b(?:open\s+parenthesis|open\s+bracket|افتح\s+قوس)\b", re.IGNORECASE), "("),
     (re.compile(r"\b(?:close\s+parenthesis|close\s+bracket|اقفل\s+قوس)\b", re.IGNORECASE), ")"),
 
-    # Percent / greater / less
     (re.compile(r"\b(?:percent|percentage)\b", re.IGNORECASE), "%"),
     (re.compile(r"\b(?:في\s+المية|في\s+المائة|في\s+الميه|بالمية|بالمائة|بالميه)\b", re.IGNORECASE), "%"),
     (re.compile(r"\b(?:greater\s+than\s+or\s+equal\s+to)\b", re.IGNORECASE), ">="),
@@ -363,12 +356,10 @@ def normalize_spoken_math(text: str) -> str:
     result = words_to_numbers(str(text))
     for pattern, sym in _SPOKEN_MATH_PATTERNS:
         result = pattern.sub(f" {sym} ", result)
-    # Clean up spaces around math symbols
     result = re.sub(r"\s+", " ", result).strip()
     result = re.sub(r"\s*([+\-*/=^><√%])\s*", r" \1 ", result)
     result = re.sub(r"√\s+", "√", result)
     result = re.sub(r"\s*\^\s*", "^", result)
-    # Tighten "5 * 6" -> "5*6" or keep clean spaces around operators? Keep compact clean expression without spaces for calculator
     return re.sub(r"\s+", " ", result).strip()
 
 
@@ -390,16 +381,12 @@ def extract_math_expression(text: str) -> str | None:
     cleaned = _CALC_WRAPPER_RE.sub(" ", converted)
     cleaned = re.sub(r"[؟?،,!]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    # Must consist only of digits, decimals, operators, parentheses, spaces, and at least one operator + digit
     if not cleaned:
         return None
-    compact = cleaned.replace(" ", "")
-    # Reject trailing '=' for typing into calculator (evaluation is triggered explicitly)
-    compact = compact.rstrip("=")
+    compact = cleaned.replace(" ", "").rstrip("=")
     if not compact:
         return None
     if re.fullmatch(r"[0-9.\+\-\*/\^()%√]+", compact) and re.search(r"[0-9]", compact) and re.search(r"[\+\-\*/\^%√]", compact):
-        # Reject single negative number unless explicitly phrased as math
         if re.fullmatch(r"-\d+(?:\.\d+)?", compact):
             return None
         return compact
@@ -432,40 +419,12 @@ _LATIN_DIGRAPHS_TO_AR = [
 ]
 
 _LATIN_CHAR_TO_AR = {
-    "a": "ا",
-    "b": "ب",
-    "c": "ك",
-    "d": "د",
-    "e": "ي",
-    "f": "ف",
-    "g": "ج",
-    "h": "ه",
-    "i": "ي",
-    "j": "ج",
-    "k": "ك",
-    "l": "ل",
-    "m": "م",
-    "n": "ن",
-    "o": "و",
-    "p": "ب",
-    "q": "ق",
-    "r": "ر",
-    "s": "س",
-    "t": "ت",
-    "u": "و",
-    "v": "ف",
-    "w": "و",
-    "x": "كس",
-    "y": "ي",
-    "z": "ز",
-    # Common Franco-Arabic (Arabizi) digits inside words
-    "2": "ا",
-    "3": "ع",
-    "5": "خ",
-    "6": "ط",
-    "7": "ح",
-    "8": "ق",
-    "9": "ص",
+    "a": "ا", "b": "ب", "c": "ك", "d": "د", "e": "ي", "f": "ف",
+    "g": "ج", "h": "ه", "i": "ي", "j": "ج", "k": "ك", "l": "ل",
+    "m": "م", "n": "ن", "o": "و", "p": "ب", "q": "ق", "r": "ر",
+    "s": "س", "t": "ت", "u": "و", "v": "ف", "w": "و", "x": "كس",
+    "y": "ي", "z": "ز",
+    "2": "ا", "3": "ع", "5": "خ", "6": "ط", "7": "ح", "8": "ق", "9": "ص",
 }
 
 _AR_TO_LATIN = {
@@ -502,6 +461,66 @@ def contains_latin(text: str) -> bool:
     return bool(_LATIN_CHAR_RE.search(str(text or "")))
 
 
+def detect_script_and_case_hints(text: str) -> dict:
+    """Detect explicit user hints about script (arabic/english) or letter case (upper/lower)."""
+    norm = normalize_text(text)
+    script = None
+    if re.search(r"(?:بالعربي|عربي|بحروف\s*عربي|\barabic\b)", norm):
+        script = "arabic"
+    elif re.search(r"(?:بالانجليزي|انجليزي|انجلش|بالانجلش|\benglish\b)", norm):
+        script = "english"
+
+    case = None
+    if re.search(r"(?:كابيتال|الكابيتال|حروف\s*كبيره|\bcapital\b|\buppercase\b|\ball\s*caps\b)", norm):
+        case = "upper"
+    elif re.search(r"(?:سمول|السمول|حروف\s*صغيره|\bsmall\b|\blowercase\b)", norm):
+        case = "lower"
+
+    return {"script": script, "case": case}
+
+
+def rank_and_disambiguate_names(
+    names: list[str],
+    query: str = "",
+    english_phonetic: str | None = None,
+    raw_utterance: str = "",
+) -> dict:
+    """Rank candidate filenames/foldernames and indicate whether choice is unambiguous."""
+    if not names:
+        return {"best": None, "ambiguous": False, "ranked": []}
+    if len(names) == 1:
+        return {"best": names[0], "ambiguous": False, "ranked": [(names[0], 1.0)]}
+
+    queries = [str(q).strip() for q in (query, english_phonetic) if q and str(q).strip()]
+    if not queries:
+        return {"best": None, "ambiguous": True, "ranked": [(n, 0.0) for n in names]}
+
+    scored = []
+    for name in names:
+        stem = Path(name).stem
+        best_score = 0.0
+        for q in queries:
+            if name == q or stem == q:
+                best_score = max(best_score, 1.0)
+            elif name.casefold() == q.casefold() or stem.casefold() == q.casefold():
+                best_score = max(best_score, 0.92)
+            elif compact_text(name) == compact_text(q) or compact_text(stem) == compact_text(q):
+                best_score = max(best_score, 0.88)
+            else:
+                ratio = max(
+                    difflib.SequenceMatcher(None, normalize_text(name), normalize_text(q)).ratio(),
+                    difflib.SequenceMatcher(None, normalize_text(stem), normalize_text(q)).ratio(),
+                )
+                best_score = max(best_score, ratio * 0.8)
+        scored.append((name, best_score))
+
+    scored.sort(key=lambda item: item[1], reverse=True)
+    top_name, top_score = scored[0]
+    second_score = scored[1][1]
+    ambiguous = (top_score - second_score) < 0.05
+    return {"best": top_name, "ambiguous": ambiguous, "ranked": scored}
+
+
 def transliterate_arabic_to_english(text: str) -> list[str]:
     """Convert an Arabic-script name to plausible Latin phonetic spellings."""
     cleaned = normalize_text(text)
@@ -522,7 +541,6 @@ def transliterate_arabic_to_english(text: str) -> list[str]:
     variants = []
     if primary:
         variants.append(primary)
-        # Common vowel/consonant alternatives (p/b, v/f, g/j)
         alt_g = primary.replace("j", "g")
         if alt_g not in variants:
             variants.append(alt_g)
@@ -548,10 +566,8 @@ def _transliterate_latin_word_to_arabic(word: str, drop_vowels: str = "none") ->
             continue
 
         ch = w[i]
-        # Collapse consecutive identical letters like "ll" -> "l"
         if i + 1 < len(w) and w[i + 1] == ch and ch.isalpha():
             i += 1
-        # Optional omission of medial short vowels for closer Arabic orthography
         if 0 < i < len(w) - 1:
             if drop_vowels == "all" and ch in ("a", "e", "i", "o", "u"):
                 i += 1
@@ -574,7 +590,6 @@ def transliterate_english_to_arabic(text: str) -> list[str]:
     variants = []
     lowered = raw.casefold()
 
-    # Check extensible alias map first
     for eng, ar_list in ALIAS_MAP.items():
         if lowered == eng:
             for item in ar_list:
@@ -583,7 +598,6 @@ def transliterate_english_to_arabic(text: str) -> list[str]:
                     variants.append(norm_item)
 
     if contains_latin(raw):
-        # Preserve file extension separately if present (e.g., "taqrir.pdf" -> "تقرير.pdf")
         ext = ""
         stem = raw
         if "." in raw and not raw.startswith(".") and " " not in raw.rsplit(".", 1)[1]:
@@ -617,7 +631,6 @@ def transliterate_english_to_arabic(text: str) -> list[str]:
                 if cand_stem and cand_stem not in variants:
                     variants.append(cand_stem)
 
-    # Also include normalized form if already Arabic
     if contains_arabic(raw):
         norm_raw = normalize_text(raw)
         if norm_raw and norm_raw not in variants:
@@ -634,8 +647,6 @@ def _latin_phonetic_skeleton(word: str) -> str:
     if w.isdigit():
         return w
 
-    # Normalize digraphs and consonant equivalences first
-    # Keep track of whether word starts with a vowel
     starts_with_vowel = w[0] in ("a", "e", "i", "o", "u")
 
     out = []
@@ -675,7 +686,6 @@ def _latin_phonetic_skeleton(word: str) -> str:
             continue
 
         ch = w[i]
-        # Collapse consecutive identical letters
         while i + 1 < len(w) and w[i + 1] == ch:
             i += 1
 
@@ -703,7 +713,6 @@ def _latin_phonetic_skeleton(word: str) -> str:
         i += 1
 
     skel = "".join(out)
-    # Collapse adjacent duplicates produced by mapping (e.g. "kk" -> "k")
     skel = re.sub(r"(.)\1+", r"\1", skel)
     return skel or w
 
@@ -728,15 +737,12 @@ def canonical_phonetic_keys(text: str, strip_ext: bool = False) -> set[str]:
 
     keys = set()
 
-    # Include alias canonical key (e.g. "داونلودز" -> "downloads")
     for eng, ar_list in ALIAS_MAP.items():
         if norm == eng or any(normalize_text(a) == norm for a in ar_list):
             keys.add(f"alias:{eng}{ext}")
 
-    # Convert Arabic words to Latin first, then compute phonetic skeleton
     latin_forms = [norm] if not contains_arabic(norm) else []
     if contains_arabic(norm):
-        # Handle trailing 'ه' (often normalized 'ة') in Arabic words
         ar_trimmed = re.sub(r"ه\b", "", norm).strip() or norm
         for src in dict.fromkeys([norm, ar_trimmed]):
             latin_forms.extend(transliterate_arabic_to_english(src))
@@ -787,14 +793,11 @@ class BilingualNameResolver:
         add(english_phonetic)
         add(symbol_variant)
 
-        # Reverse-alias lookup if user gave Arabic name of an English folder
         norm_target = normalize_text(target)
         for eng, ar_list in self.aliases.items():
             if any(normalize_text(a) == norm_target for a in ar_list):
                 add(eng)
 
-        # If target is Arabic script and no English match found yet in literal forms,
-        # also provide transliterated English candidates in Stage 1.
         if contains_arabic(target):
             for lat in transliterate_arabic_to_english(target):
                 add(lat)

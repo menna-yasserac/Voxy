@@ -1,3 +1,4 @@
+import os
 import threading
 from pathlib import Path
 
@@ -10,7 +11,8 @@ class WakeWordService:
 
     SAMPLE_RATE = 16000
     CHUNK_SIZE = 1280
-    THRESHOLD = 0.5
+    THRESHOLD = float(os.environ.get("VOXY_WAKE_THRESHOLD", "0.42"))
+    MIC_GAIN = float(os.environ.get("VOXY_WAKE_GAIN", "1.8"))
 
     def __init__(self, on_wake):
         self.on_wake = on_wake
@@ -76,6 +78,13 @@ class WakeWordService:
                         break
 
                     audio = np.squeeze(audio)
+
+                    if self.MIC_GAIN != 1.0:
+                        audio = np.clip(
+                            audio.astype(np.float32) * self.MIC_GAIN,
+                            -32768,
+                            32767
+                        ).astype(np.int16)
 
                     prediction = self.model.predict(audio)
 

@@ -5,83 +5,149 @@ import time
 from groq import Groq
 
 from audio_service_AI import clean_text, detect_language
-from command_cache import CommandCache, normalize_command_text
-from name_resolver import extract_math_expression, normalize_text
+from command_cache import CommandCache, autocorrect_command, normalize_command_text
+from name_resolver import normalize_spoken_math, normalize_spoken_numbers
 
 
-SYSTEM_PROMPT = """You are Voxy, an Ubuntu Linux desktop voice-assistant NLU. Convert spoken Arabic (Egyptian/MSA), English, or mixed Arabic-English (incl. minor STT typos) into ONE JSON action.
+SYSTEM_PROMPT = """You are Voxy, the natural-language command understanding engine of an Ubuntu Linux desktop voice assistant.
+Convert the user's MEANING into structured JSON actions. You are NOT a keyword matcher.
 
-RULES:
-1. Output valid JSON only, no markdown. Always include `intent`, `confidence` (0..1), `needs_clarification` (bool). Include only non-null fields; use `actions`: [...] for sequential multi-step.
-2. Intents (use ONLY these): open_application, close_application, switch_application, open_website, search_web, search_video, play_video, open_local_file, select_search_result, list_directory, click, click_element, type_text, type_into_element, press_key, scroll, go_back, go_forward, go_home, increase_volume, decrease_volume, set_volume, mute, unmute, create_structure, start_dictation, delete_item, trash_item, restore_item, list_trash, empty_trash, move_item, copy_item, rename_item, get_metadata, edit_text_file, compare_files, merge_files, annotate_pdf, calculate, session_recap, stop_action, undo_last_action, get_running_status, get_time, get_date, get_temperature, search_files, zip_items, unzip_archive, scaffold_folder, organize_folder, pin_folder, find_duplicates, confirm_action, conversational_response, unknown.
-3. Targets/case: keep file/folder/app names as spoken (preserve case & script). Arabic that phonetically spells an English word (e.g. "داونلودز"->Downloads, "كالكوليتر"->calculator): keep Arabic in `target` AND set `english_phonetic` to English. Spoken symbols (underscore/dash/star/dot/slash): keep literal in `target` and set `symbol_variant`.
-4. Routing: desktop apps (calculator, terminal, vscode, files/nautilus, settings, firefox, vlc, text editor)->open_application. Websites/URLs->open_website. Close app/tab->close_application. Focus/switch->switch_application. Math ("5 في 6", "احسب 20+5", "thirty times four")->calculate (`text`=expression). Web/Video: search_web(`query`,`platform`:google|google_images|youtube), search_video(`query`), play_video(`query`,`selection`,`platform`="youtube"). Ordinal result ("أول لينק","second result")->select_search_result(`selection`=1-based int). Screen: click_element(`target`=visible text, `action`="right_click"|"double_click"), click(`x`,`y`), type_text(`text`), type_into_element(`target`,`text`), press_key(`key`), scroll(`action`="up"|"down",`amount`=4). Volume: increase/decrease_volume(`amount`=10; 25 if "a lot"/كتير), set_volume(`value`), mute, unmute.
-5. Files strictly inside Home: open_local_file(`target`,`parent_folder`), list_directory, create_structure(`target`=parent,`folder_name`,`file_name`,`content`), start_dictation(`file_name`), delete_item/trash_item(`target`,`permanent`=true only if explicit), restore_item, list_trash, empty_trash, move_item(`source_path`,`destination_path`,`parent_folder`, or `extension`/`query`/`recency` filter), copy_item(`source_path`,`destination_path`,`parent_folder`), rename_item(`source_path`,`new_name`), get_metadata(`target`,`parent_folder`), edit_text_file(.txt only: `target`,`content`,`action`="append"|"prepend"|"replace"), compare_files(`source_path`,`secondary_target`), merge_files(`source_path`,`secondary_target`,`new_name`), annotate_pdf(`target`,`action`="open"|"set_color"|"set_tool"|"undo"|"clear"|"save"|"close",`color`,`mode`="pen"|"highlighter"), search_files(`query`,`extension`,`recency`,`parent_folder`), zip_items, unzip_archive, scaffold_folder(`target`,`folder_name`,`subfolders`), organize_folder(`target`,`extension`), pin_folder(`action`="pin"|"open"|"list"|"unpin",`target`,`bookmark_name`), find_duplicates(`target`), undo_last_action, session_recap, stop_action.
-6. Pending state: if `has_pending_confirmation` and user approves->confirm_action(`action`="confirm"); declines->`action`="cancel". If `has_pending_file_selection` and user picks an item->select_search_result(`selected_path`/`selection`/`parent_folder`) or `action`="cancel". Unrelated self-contained new command: ignore pending state, parse the new command.
-7. Unclear/missing required target: `needs_clarification`=true and ask ONE short question in `response_text` (user's language). Never invent paths/coords."""
+==================================================
+1. LANGUAGE, CONJUNCTIONS & MEANING INTERPRETATION
+==================================================
+Understand naturally spoken:
+- Egyptian Arabic & colloquial variations (e.g., "افتحلي", "دوس على", "هات اللي تحت", "اللي في الداونلودز", "امسحه", "غير اسمه لـ").
+- Modern Standard Arabic, English, and Arabic-English mixed speech (code-switching).
+- Short commands, incomplete sentences, context-dependent references ("اقفله", "شغله", "موجود فين", "لخصهولي", "it", "that").
+- NOISY / PHONETIC STT RECOVERY: Whisper STT may merge, split, or phonetically distort Egyptian Arabic words, numbers, math operators, or English acronyms. Always infer the intended meaning, digits, operators, and target names directly from phonetic context in this single pass.
+- SHARED-VERB CONJUNCTIONS & COMPOUND COMMANDS ("واو العطف" / "and" / "then"):
+  * Distribute a single leading verb across all conjoined targets.
+  * Whenever the user asks two or more questions or actions in one sentence (e.g., "الساعة والتاريخ", "الساعة كام ودرجة الحرارة في الجيزة", "إيه عدد الملفات اللي اسمها متشابه وإيه عدد الملفات اللي محتواها متطابق"), ALWAYS emit separate action objects in `"actions": [...]` in order—one per sub-request, each with its own `intent` and parameters (`mode`, `action`, `target`, etc.). NEVER merge two distinct requests or two different `find_duplicates` modes into one action.
+- SAFE VOXY SHUTDOWN ORDER:
+  * Treat ONLY explicit self-exit requests targeting `"Voxy"`, `"Voxie"`, `"فوكسي"`, `"فاكسي"` (e.g., "اقفل فوكسي", "close voxy") as `{"intent": "close_application", "target": "voxy"}`.
+  * NEVER treat `"فايرفوكس"` / `"firefox"` as Voxy, and NEVER emit `close_application` for `"voxy"` when `"فوكسي"` is just a wake-word prefix before another command.
+  * Whenever a multi-action command includes closing Voxy, ALWAYS emit separate `close_application` actions for every named app/window AND place `{"intent": "close_application", "target": "voxy"}` **LAST** in `actions`.
 
+==================================================
+2. TARGET, PHONETICS, ITEM TYPE & SYMBOL EXTRACTION
+==================================================
+- Keep the exact spoken target in `target` (preserve exact uppercase/lowercase letters for files/folders).
+- STRICT ITEM TYPE (`mode`): If the user explicitly specifies folder vs. file ("فولدر"/"folder" vs. "فايل"/"file"), set `"mode": "folder"` or `"mode": "file"` (otherwise use `mode` for intent-specific modes listed below).
+- ARABIC-TRANSCRIBED ENGLISH (`english_phonetic`): Keep Arabic string in `target` AND put English spelling in `english_phonetic`.
+- SPOKEN SYMBOLS (`symbol_variant`): Keep literal words in `target` AND put symbol form in `symbol_variant`.
+- LINUX FOLDERS: Normalize "داونلودز"->"Downloads" | "ديسكتوب"->"Desktop" | "دوكيومنتس"->"Documents" | "هوم"/"الهوم"->"Home".
 
-_FILLER_NOISE_EXACT = {
-    "so", "um", "uh", "umm", "uhh", "uhm", "erm", "er", "ah", "hmm", "hm",
-    "mm", "mmm", "well", "like", "you know", "thanks for watching",
-    "thank you for watching", "subscribe", "subtitles", "bye",
-    "طيب", "يعني", "يعنى", "امم", "اممم", "ممم", "مم", "آآ", "بص", "ثواني",
-    "ترجمه", "ترجمة", "اشترك", "شكرا للمشاهده", "شكرا للمشاهدة",
+==================================================
+3. SUPPORTED EXECUTION INTENTS (USE ONLY THESE)
+==================================================
+open_application, close_application, switch_application, open_website, search_web, search_video, play_video,
+open_local_file, select_search_result, list_directory, click, click_element, type_text, type_into_element,
+press_key, list_ui_elements, scroll, go_back, go_forward, go_home, increase_volume, decrease_volume,
+set_volume, mute, unmute, create_structure, start_dictation, delete_item, trash_item, restore_item,
+list_trash, empty_trash, move_item, copy_item, rename_item, get_metadata, get_file_info, locate_file,
+summarize_file, edit_text_file, compare_text_files, merge_text_files, annotate_pdf, undo_last_action,
+get_running_status, get_system_info, find_largest_files, set_theme,
+get_time, get_date, get_temperature, get_session_recap, search_files, search_file_content,
+zip_items, unzip_archive, scaffold_folder, organize_folder, pin_folder, find_duplicates,
+confirm_action, conversational_response, unknown.
+
+==================================================
+4. DOMAIN ROUTING RULES
+==================================================
+A. APPS, WEBSITES, THEME & ACTIVE WINDOW INTERACTION:
+- STANDARDIZE APP TARGETS: `"الفايلز"`/`"الملفات"` -> `"files"`, `"الكالكوليتر"`/`"الآلة الحاسبة"` -> `"calculator"`, `"فوكسي"` -> `"voxy"`, `"فايرفوكس"` -> `"firefox"`, `"كروم"` -> `"chrome"`, `"ترمنال"` -> `"terminal"`, `"في اس كود"` -> `"vs code"`, `"الاعدادات"` -> `"settings"`.
+- `set_theme`: `mode="dark"` | `"light"` | `"toggle"`.
+- Active-app input & Calculator: `type_text` (`text`). CRITICAL FOR CALCULATOR: Convert spoken numbers/operators (`في`->`*`, `على`->`/`, `زائد`->`+`, `ناقص`/`نقص`->`-`) to digits AND ALWAYS append `"="` at the end of `text`. If user says "في الكالكوليتر احسب ...", emit `switch_application` (`target: "calculator"`) BEFORE `type_text`.
+
+B. WEB & VIDEO SEARCH:
+- `search_web`, `search_video`, `play_video`, `select_search_result`.
+
+C. SCREEN CLICKING, SCROLLING & VOLUME:
+- `click_element`, `click`, `scroll`, `go_back`, `go_forward`, `go_home`, `increase_volume`, `decrease_volume`, `set_volume`, `mute`, `unmute`.
+
+D. FILES & FOLDERS (STRICTLY INSIDE HOME):
+- `open_local_file`, `list_directory`, `create_structure`, `start_dictation`, `delete_item`, `trash_item`, `restore_item`, `list_trash`, `empty_trash`, `rename_item`.
+- `copy_item` / `move_item`:
+  - For a specific file/folder: `source_path`, `destination_path`, optional `parent_folder`.
+  - When copying/moving files by extension or category (e.g., "جمع كل الفايلز اللي بامتداد PY وحطها في فولدر PY Extension", "اعمل نسخة من الفايلز اللي بامتداد PY", "انقل كل ملفات pdf إلى ..."): ALWAYS set `"extension": ".py"` (or `".pdf"`, `"images"`, etc.) and leave `"source_path": null` (unless a source folder is named). NEVER put `"*.py"` in `source_path`.
+- `find_largest_files`: optional `parent_folder`, `amount` = exact integer requested (default 10). If the user ALSO asks where the largest file is located ("أكبر ملف عندي موجود فين" / "أكبر ملف إيه الباث بتاعه"), set `"mode": "with_path"` and `"amount": 1` (unless another count is given).
+- `locate_file`: Whenever the user asks where a file/folder is or what its path is ("موجود فين", "مكانه فين", "في أنهي فولدر", "إيه مساره", "إيه الباث بتاعه", "where is ...") -> optional `target` (leave null if referring to the previously discussed file).
+- `find_duplicates`: Whenever the user asks for duplicate/similar files:
+  - Comparing content ("إيه الملفات المتكررة", "محتوى الملفات المتشابهة", "محتواها متطابق", "نفس المحتوى حتى باختلاف الأسماء") -> `mode="content"`.
+  - Comparing names ("إيه الأسماء المتشابهة", "الملفات اللي اسمها متشابه", "أسمائها زي بعض") -> `mode="name"`.
+  - Count vs. List: If the user asks ONLY for the count/number ("عدد", "كام", "كم", "how many", "count"), set `"action": "count"`. Otherwise leave `"action": null`.
+  - Leave `"target": null` unless the user explicitly names a folder to scan (e.g., "في الداونلودز" -> `target: "Downloads"`). NEVER put `"files"` or `"ملفات"` in `target`.
+- `summarize_file`: Summarize a file by voice ("لخصلي فايل كذا", "الفايل ده بيتكلم عن إيه", "لخصهولي") -> optional `target` (null if follow-up).
+- `search_file_content`: Search inside file contents ("دورلي على الملف اللي مكتوب فيه ...", "أنهي ملف فيه كلمة ...") -> `query`, optional `parent_folder`, `extension`.
+- `get_file_info` / `get_metadata`: Quick file stats ("حجمه كام", "فيه كام سطر", "اتعدل إمتى") -> `target`, `parent_folder`.
+- `organize_folder`: Organize folder by type (`mode="type"`, default) OR by size (`mode="size"`, e.g. "قسم الملفات حسب الحجم" / "حط اللي حجمهم زي بعض في فولدرات").
+- `edit_text_file`, `compare_text_files`, `merge_text_files`, `annotate_pdf`, `search_files`, `zip_items`, `unzip_archive`, `scaffold_folder`, `pin_folder`, `undo_last_action`.
+
+E. SYSTEM QUERIES, SESSION & VOICE STYLE:
+- `get_system_info`, `get_time`, `get_date`, `get_running_status`, `get_session_recap`, `conversational_response`.
+- `get_temperature`: Weather OR device/CPU temperature.
+  - If the user names a city/place (e.g., "في المنصورة", "في الجيزة", "في حلوان", "in Alexandria", "in London"), put ONLY that city/place name in `target` AND ALWAYS put its standard English city spelling in `english_phonetic` (e.g., `target: "المنصورة"`, `english_phonetic: "Mansoura"`).
+  - If asking about device/CPU temperature, put `"cpu"` in `target`.
+  - If no city is mentioned, leave `target: null`.
+- NEVER include full directory paths (`/home/...`) in `response_text` or `spoken_feedback`.
+
+==================================================
+5. STATEFUL CONFIRMATION, SELECTION & CLARIFICATION
+==================================================
+Check the provided conversation context flags first:
+1) `has_pending_confirmation` is true:
+- Approval ("yes", "confirm", "ok", "آه", "ايوه", "تمام", "موافق", "نفذ") -> `intent="confirm_action"`, `action="confirm"`.
+- Refusal ("no", "cancel", "لا", "لأ", "الغي", "بلاش", "خلاص") -> `intent="confirm_action"`, `action="cancel"`.
+2) `has_pending_file_selection` is true:
+- ALWAYS emit `intent="select_search_result"`. NEVER emit `open_local_file` or `delete_item` while `has_pending_file_selection` is true.
+- Cancel ("خلاص", "الغي", "cancel") -> `intent="select_search_result"`, `action="cancel"`.
+- User picks by rank/number ("الأول", "التاني واحد", "تالت واحد", "السابع", "العاشر", "رقم 12", "the second one") -> `intent="select_search_result"`, `selection` = 1-based integer (or `-1` for "الأخير"/"last").
+- User picks by path/case/description ("اللي في Downloads", "الكابيتال", "بتاع Projects") -> `intent="select_search_result"`, `selected_path` (exact matching string from `pending_file_candidates`) and/or `parent_folder` / `target` as hint.
+3) `pending_clarification` is active:
+- Merge user reply with `original_utterance`/`partial_intent` and output the resolved action (`needs_clarification=false`), or parse a completely unrelated new command normally.
+
+==================================================
+6. REQUIRED JSON OUTPUT FORMAT
+==================================================
+Return ONLY valid JSON (no markdown, no extra text).
+Required top-level keys:
+{
+  "intent": "intent_name",
+  "confidence": 0.95,
+  "needs_clarification": false,
+  "detected_language": "ar",
+  "spoken_feedback": null,
+  "actions": []
 }
+Optional fields (include ONLY when non-null):
+target, parent_folder, selected_path, english_phonetic, symbol_variant, application, platform, query, selection, action, amount, value, text, x, y, folder_name, file_name, content, source_path, destination_path, new_name, color, mode, permanent, subfolders, extension, recency, bookmark_name, preset, key, response_text.
+"""
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 
 
 class CommandUnderstanding:
 
     _CONFIRM_WORDS = {
         "yes", "yeah", "yep", "sure", "confirm", "ok", "okay", "approve",
-        "do it", "go ahead", "delete it",
-        "آه", "اه", "ايوه", "أيوه", "ايوة", "موافقة", "موافق", "تمام",
-        "اكيد", "أكيد", "ماشي", "نفذ", "امسحه", "امسحيه", "احذفه", "دوس", "اضغط",
+        "آه", "اه", "ايوه", "أيوه", "موافقة", "موافقه", "موافق", "موفق", "موفقه",
+        "تمام", "اكيد", "أكيد", "ماشي", "نفذ", "امسحه", "امسحيه", "دوس", "اضغط",
+        "ايه موافقة", "ايوه موافقة", "اه موافق", "اه موافقة"
     }
     _CANCEL_WORDS = {
-        "no", "nope", "cancel", "stop", "abort", "nevermind", "never mind", "dont", "don't",
-        "لا", "لأ", "الغي", "إلغاء", "الغاء", "بلاش", "خلاص", "مش عايز", "مش عايزة",
+        "no", "nope", "cancel", "stop", "abort", "nevermind",
+        "لا", "لأ", "الغي", "ألغي", "إلغاء", "الغاء", "بلاش", "خلاص", "مش عايز", "مش عايزة"
     }
-    _STOP_WORDS = {
-        "stop", "stop talking", "be quiet", "shut up", "quiet", "stop dictation",
-        "اسكت", "اسكتي", "وقف", "وقفي", "اقف", "توقف", "كفاية", "كفايه",
-        "وقف الكلام", "وقف الصوت",
-    }
-    _RECAP_PHRASES = {
-        "session recap", "recap", "what did we do", "what have we done",
-        "recent actions", "summary of actions", "show session recap",
-        "ملخص الجلسة", "ملخص الجلسه", "ايه اللي عملناه", "عملنا ايه", "عملنا ايه دلوقتي",
-    }
+    _CLARIFICATION_TTL_SECONDS = 90.0
 
-    _SELF_CONTAINED_START_VERBS = {
-        "open", "close", "launch", "start", "switch", "search", "find", "play",
-        "create", "make", "delete", "remove", "trash", "restore", "move", "copy",
-        "rename", "list", "show", "compare", "merge", "zip", "unzip", "extract",
-        "organize", "pin", "scroll", "increase", "decrease", "mute", "unmute",
-        "calculate", "compute", "what", "undo", "recap",
-        "افتح", "افتحي", "اقفل", "اقفلي", "شغل", "شغلي", "ابحث", "ابحثي",
-        "دور", "دوري", "اعمل", "اعملي", "انشئ", "امسح", "امسحي", "احذف",
-        "احذفي", "رجع", "رجعي", "استرجع", "انقل", "انقلي", "انسخ", "انسخي",
-        "غير", "غيري", "اعرض", "اعرضي", "قارن", "قارني", "ادمج", "ادمجي",
-        "اضغط", "دوس", "فك", "نظم", "ثبت", "انزل", "اطلع", "علي", "وطي",
-        "اكتم", "احسب", "تراجع", "الساعة", "الساعه", "تاريخ", "درجة", "درجه",
-    }
-
-    def __init__(
-        self,
-        api_key=None,
-        model="openai/gpt-oss-120b",
-        cache=None,
-        cache_path=None,
-    ):
+    def __init__(self, api_key=None, model="openai/gpt-oss-120b"):
         self.api_key = api_key or os.getenv("GROQ_API_KEY")
-
         if not self.api_key:
             raise ValueError("GROQ_API_KEY is not configured.")
 
-        self.client = Groq(api_key=self.api_key)
+        self.client = Groq(api_key=self.api_key, timeout=8.0)
         self.model = model
-        self.cache = cache if cache is not None else CommandCache(cache_path=cache_path)
+        self.cache = CommandCache()
 
         self.conversation_context = {
             "last_intent": None,
@@ -99,293 +165,260 @@ class CommandUnderstanding:
             "pending_extra": {},
             "has_pending_confirmation": False,
             "pending_confirmation_question": None,
+            "pending_clarification": None,
         }
-        self.pending_clarification = None
-
-    # =====================================
-    # STATEFUL CLARIFICATION & CONTEXT
-    # =====================================
-
-    def set_pending_clarification(
-        self,
-        original_utterance=None,
-        partial_intent=None,
-        context=None,
-        candidates=None,
-    ):
-        self.pending_clarification = {
-            "original_utterance": str(original_utterance or ""),
-            "partial_intent": partial_intent,
-            "context": dict(context) if isinstance(context, dict) else {},
-            "candidates": [str(c) for c in (candidates or [])],
-            "timestamp": time.time(),
-        }
-
-    def clear_pending_clarification(self):
-        self.pending_clarification = None
-
-    def get_pending_clarification(self, ttl_seconds=120.0):
-        pc = self.pending_clarification
-        if not isinstance(pc, dict):
-            return None
-        if (time.time() - float(pc.get("timestamp") or 0.0)) > ttl_seconds:
-            self.pending_clarification = None
-            return None
-        return pc
+        self._pending_clarification_expires_at = 0.0
 
     def set_pending_file_selection(self, pending: bool, candidates=None, operation=None, extra=None):
         self.conversation_context["has_pending_file_selection"] = bool(pending)
         if pending and candidates:
-            cands = [str(c) for c in candidates]
-            self.conversation_context["pending_file_candidates"] = cands
+            self.conversation_context["pending_file_candidates"] = [str(c) for c in candidates]
             self.conversation_context["pending_operation"] = operation
             self.conversation_context["pending_extra"] = extra or {}
-            orig = (extra or {}).get("original_utterance") or self.conversation_context.get("last_raw_command") or ""
-            self.set_pending_clarification(
-                original_utterance=orig,
-                partial_intent={"intent": operation or "select_search_result", **(extra or {})},
-                context={"kind": "file_selection", "operation": operation},
-                candidates=cands,
-            )
         elif not pending:
             self.conversation_context["pending_file_candidates"] = []
             self.conversation_context["pending_operation"] = None
             self.conversation_context["pending_extra"] = {}
-            pc = self.get_pending_clarification()
-            if pc and pc.get("context", {}).get("kind") == "file_selection":
-                self.clear_pending_clarification()
 
     def set_pending_confirmation(self, pending: bool, question=None):
         self.conversation_context["has_pending_confirmation"] = bool(pending)
         self.conversation_context["pending_confirmation_question"] = (
             str(question) if (pending and question) else None
         )
-        if pending:
-            self.set_pending_clarification(
-                original_utterance=self.conversation_context.get("last_raw_command") or "",
-                partial_intent={"intent": "confirm_action"},
-                context={"kind": "confirmation", "question": str(question or "")},
-                candidates=[],
-            )
-        else:
-            pc = self.get_pending_clarification()
-            if pc and pc.get("context", {}).get("kind") == "confirmation":
-                self.clear_pending_clarification()
 
-    # =====================================
-    # NOISE / HESITATION FILTER
-    # =====================================
+    def set_pending_clarification(
+        self,
+        original_utterance: str,
+        question: str,
+        partial_intent: str | None = None,
+        candidates: list[str] | None = None,
+        partial_data: dict | None = None,
+    ):
+        self.conversation_context["pending_clarification"] = {
+            "original_utterance": str(original_utterance or "").strip(),
+            "partial_intent": partial_intent,
+            "question": str(question or "").strip(),
+            "candidates": [str(c) for c in (candidates or [])[:12]],
+            "partial_data": partial_data or {},
+        }
+        self._pending_clarification_expires_at = time.monotonic() + self._CLARIFICATION_TTL_SECONDS
 
-    def is_ignorable_noise(self, command: str) -> bool:
-        """Return True for standalone hesitation fillers or unintelligible noise artifacts."""
-        raw = str(command or "").strip()
-        if not raw:
-            return True
-        if raw.startswith("[Follow-up context"):
-            return False
-        # Bracketed audio tags like [Music], (inaudible), [Silence]
-        if re.fullmatch(r"[\[(][^\])\n]{1,40}[\])]", raw):
-            return True
-        if not re.search(r"[\w\u0600-\u06FF]", raw):
-            return True
-        cleaned = normalize_command_text(raw)
-        if not cleaned:
-            return True
-        if cleaned in _FILLER_NOISE_EXACT:
-            return True
-        # Single isolated punctuation/letter artifact (not a valid digit selection)
-        if len(cleaned) == 1 and not cleaned.isdigit():
-            return True
-        return False
+    def clear_pending_clarification(self):
+        self.conversation_context["pending_clarification"] = None
+        self._pending_clarification_expires_at = 0.0
+
+    def _has_active_pending_state(self) -> bool:
+        if (
+            self.conversation_context.get("pending_clarification")
+            and time.monotonic() > self._pending_clarification_expires_at
+        ):
+            self.clear_pending_clarification()
+        return bool(
+            self.conversation_context.get("has_pending_confirmation")
+            or self.conversation_context.get("has_pending_file_selection")
+            or self.conversation_context.get("pending_clarification")
+        )
+
+    def _compact_context_for_llm(self) -> str:
+        ctx = {}
+        for k, v in self.conversation_context.items():
+            if v in (None, False, "", [], {}):
+                continue
+            if k == "pending_file_candidates" and isinstance(v, list):
+                ctx[k] = v[:15]
+            elif k == "pending_extra" and not self.conversation_context.get("has_pending_file_selection"):
+                continue
+            else:
+                ctx[k] = v
+        return json.dumps(ctx, ensure_ascii=False)
+
+    @staticmethod
+    def _extract_general_selection_number(cleaned: str) -> int | None:
+        """Parse any numeric or ordinal selection (1..1000, or -1 for last) without letting 'واحد' override ordinals."""
+        m_raw_digit = re.search(r"\b(\d+)\b", cleaned)
+        if m_raw_digit:
+            val = int(m_raw_digit.group(1))
+            if 1 <= val <= 1000:
+                return val
+
+        ordinals = [
+            (2, r"\b(?:التاني[ةه]?|الثاني[ةه]?|تاني[ةه]?|ثاني[ةه]?|second)\b"),
+            (3, r"\b(?:التالت[ةه]?|الثالث[ةه]?|تالت[ةه]?|ثالث[ةه]?|third)\b"),
+            (4, r"\b(?:الرابع[ةه]?|رابع[ةه]?|fourth)\b"),
+            (5, r"\b(?:الخامس[ةه]?|خامس[ةه]?|fifth)\b"),
+            (6, r"\b(?:السادس[ةه]?|سادس[ةه]?|sixth)\b"),
+            (7, r"\b(?:السابع[ةه]?|سابع[ةه]?|seventh)\b"),
+            (8, r"\b(?:التامن[ةه]?|الثامن[ةه]?|تامن[ةه]?|ثامن[ةه]?|eighth)\b"),
+            (9, r"\b(?:التاسع[ةه]?|تاسع[ةه]?|ninth)\b"),
+            (10, r"\b(?:العاشر[ةه]?|عاشر[ةه]?|tenth)\b"),
+            (1, r"\b(?:الاول[ةه]?|الأول[ةه]?|اول[ةه]?|أول[ةه]?|اولاني|الأولاني|first)\b"),
+            (-1, r"\b(?:الاخير[ةه]?|الأخير[ةه]?|اخر\s*(?:واحد[ةه]?|مسار|اختيار)?|آخر\s*(?:واحد[ةه]?|مسار|اختيار)?|last(?:\s+one)?)\b"),
+        ]
+        for idx_num, pat in ordinals:
+            if re.search(pat, cleaned):
+                return idx_num
+
+        num_str = normalize_spoken_numbers(cleaned)
+        m_digit = re.search(r"\b(\d+)\b", num_str)
+        if m_digit:
+            val = int(m_digit.group(1))
+            if 1 <= val <= 1000:
+                return val
+        return None
+
+    @staticmethod
+    def _looks_compound_command(cleaned: str) -> bool:
+        return bool(
+            re.search(r"\b(?:and|then)\b|(?:^|\s)و(?:ال|إ|ا|م|س|ع|ف|ك|ت|ن|ي)", cleaned)
+        )
 
     # =====================================
     # FAST-PATH LOCAL ROUTER (< 2ms)
     # =====================================
 
-    @staticmethod
-    def _extract_ordinal_choice(cleaned: str) -> int | None:
-        if cleaned.isdigit():
-            v = int(cleaned)
-            return v if 1 <= v <= 100 else None
-        patterns = [
-            (1, r"^(?:the\s+)?(?:first|1st)(?:\s+one)?$|^رقم\s*1$|^(?:الاول|الأول|اول\s+واحد|أول\s+واحد|الاولاني)$"),
-            (2, r"^(?:the\s+)?(?:second|2nd)(?:\s+one)?$|^رقم\s*2$|^(?:التاني|الثاني|تاني\s+واحد|التانيه)$"),
-            (3, r"^(?:the\s+)?(?:third|3rd)(?:\s+one)?$|^رقم\s*3$|^(?:التالت|الثالث|تالت\s+واحد)$"),
-            (4, r"^(?:the\s+)?(?:fourth|4th)(?:\s+one)?$|^رقم\s*4$|^(?:الرابع|رابع\s+واحد)$"),
-            (5, r"^(?:the\s+)?(?:fifth|5th)(?:\s+one)?$|^رقم\s*5$|^(?:الخامس|خامس\s+واحد)$"),
-        ]
-        for idx, pat in patterns:
-            if re.match(pat, cleaned):
-                return idx
-        m = re.match(r"^(?:number|option|choice|رقم|اختيار)\s+(\d+)$", cleaned)
-        if m:
-            v = int(m.group(1))
-            return v if 1 <= v <= 100 else None
-        return None
+    def _try_fast_path(self, raw_command):
+        text = str(raw_command or "").strip()
+        cleaned = re.sub(r"[!؟?،,;:\"]+", " ", text)
+        cleaned = re.sub(r"\.(?=\s|$)", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+        if not cleaned:
+            return None
 
-    def _looks_like_unrelated_new_command(self, cleaned: str) -> bool:
-        tokens = cleaned.split()
-        if not tokens:
-            return False
-        if tokens[0] in self._SELF_CONTAINED_START_VERBS and len(tokens) >= 2:
-            # Phrases like "لا قصدي ..." or "delete it" are refinements/confirmations, not unrelated commands
-            if tokens[0] in ("لا", "لأ", "no", "delete", "امسح", "احذف") and any(
-                t in ("it", "this", "that", "ده", "دي", "امسحه", "احذفه", "قصدي") for t in tokens
-            ):
-                return False
-            return True
-        if extract_math_expression(cleaned) is not None:
-            return True
-        return False
-
-    def _try_pending_clarification_merge(self, raw_command: str, cleaned: str):
-        """Merge user confirmation, selection, or refinement with active pending state."""
-        norm_clean = normalize_command_text(cleaned)
-        tokens = set(norm_clean.split())
-
-        # 1. Active confirmation (e.g. single-match delete confirmation)
+        # 1. Instant reply for pending voice confirmation
         if self.conversation_context.get("has_pending_confirmation"):
-            norm_confirm = {normalize_command_text(w) for w in self._CONFIRM_WORDS}
-            norm_cancel = {normalize_command_text(w) for w in self._CANCEL_WORDS}
-            if norm_clean in norm_confirm or (tokens & norm_confirm and not (tokens & norm_cancel)):
+            tokens = set(cleaned.split())
+            if cleaned in self._CONFIRM_WORDS or (tokens & self._CONFIRM_WORDS and not (tokens & self._CANCEL_WORDS)):
                 res = self._empty_action()
                 res["intent"] = "confirm_action"
                 res["action"] = "confirm"
                 res["confidence"] = 1.0
                 return res
-            if norm_clean in norm_cancel or (tokens & norm_cancel and len(tokens) <= 4):
+            if cleaned in self._CANCEL_WORDS or (tokens & self._CANCEL_WORDS):
                 res = self._empty_action()
                 res["intent"] = "confirm_action"
                 res["action"] = "cancel"
                 res["confidence"] = 1.0
                 return res
 
-        # 2. Active multi-match candidate selection
+        # 2. General instant reply for pending file/folder disambiguation (any number/ordinal)
         if self.conversation_context.get("has_pending_file_selection"):
-            norm_cancel = {normalize_command_text(w) for w in self._CANCEL_WORDS}
-            if norm_clean in norm_cancel:
+            if cleaned in self._CANCEL_WORDS or (set(cleaned.split()) & self._CANCEL_WORDS):
                 res = self._empty_action()
                 res["intent"] = "select_search_result"
                 res["action"] = "cancel"
                 res["confidence"] = 1.0
                 return res
-
-            ord_idx = self._extract_ordinal_choice(norm_clean)
-            if ord_idx is not None:
+            sel_num = self._extract_general_selection_number(cleaned)
+            if sel_num is not None:
                 res = self._empty_action()
                 res["intent"] = "select_search_result"
-                res["selection"] = ord_idx
+                res["selection"] = sel_num
                 res["confidence"] = 1.0
                 return res
 
-            if norm_clean in ("the last one", "last one", "last", "الاخير", "الأخير", "اخر واحد"):
-                cands = self.conversation_context.get("pending_file_candidates") or []
-                if cands:
-                    res = self._empty_action()
-                    res["intent"] = "select_search_result"
-                    res["selection"] = len(cands)
-                    res["confidence"] = 1.0
-                    return res
-
-            # Direct folder refinement e.g. "في Downloads" / "in Documents" / "اللي في الديسكتوب"
-            m_folder = re.match(
-                r"^(?:the\s+one\s+in|one\s+in|in|inside|اللي\s+في|اللي\s+جوه|في|جوه)\s+(.+)$",
-                str(raw_command).strip(),
-                re.IGNORECASE,
-            )
-            if m_folder and not self._looks_like_unrelated_new_command(norm_clean):
-                res = self._empty_action()
-                res["intent"] = "select_search_result"
-                res["parent_folder"] = m_folder.group(1).strip()
-                res["confidence"] = 0.95
-                return res
-
-        # 3. General short-lived pending_clarification (e.g., "I meant Calculator" / "لأ قصدي كذا" / "في Downloads")
-        pc = self.get_pending_clarification()
-        if pc:
-            m_meant = re.match(
-                r"^(?:i\s+meant|no\s+i\s+meant|actually\s+i\s+meant|meant|لأ\s+قصدي|لا\s+قصدي|قصدي|اقصد|أقصد)\s+(.+)$",
-                str(raw_command).strip(),
-                re.IGNORECASE,
-            )
-            if m_meant:
-                corrected_target = m_meant.group(1).strip()
-                partial = pc.get("partial_intent")
-                if isinstance(partial, dict) and partial.get("intent") and partial["intent"] not in ("unknown", "select_search_result", "confirm_action"):
-                    merged = self._empty_action()
-                    merged.update(partial)
-                    merged["target"] = corrected_target
-                    merged["needs_clarification"] = False
-                    merged["confidence"] = 0.95
-                    self.clear_pending_clarification()
-                    return merged
-                # Otherwise let the corrected phrase run as a clean command while discarding old clarification
-                self.clear_pending_clarification()
-                return {"_reparse_text": corrected_target, "_discard_pending": True}
-
-            m_loc = re.match(
-                r"^(?:in|into|to|inside|في|جوه|لـ|ل|الى|إلى)\s+(.+)$",
-                str(raw_command).strip(),
-                re.IGNORECASE,
-            )
-            partial = pc.get("partial_intent")
-            if m_loc and isinstance(partial, dict) and partial.get("intent") in (
-                "move_item", "copy_item", "create_structure", "open_local_file", "search_files"
-            ):
-                loc = m_loc.group(1).strip()
-                merged = self._empty_action()
-                merged.update(partial)
-                if partial["intent"] in ("move_item", "copy_item"):
-                    merged["destination_path"] = loc
-                elif partial["intent"] == "create_structure":
-                    merged["target"] = loc
-                else:
-                    merged["parent_folder"] = loc
-                merged["needs_clarification"] = False
-                merged["confidence"] = 0.95
-                self.clear_pending_clarification()
-                return merged
-
-        return None
-
-    def _try_fast_path(self, raw_command):
-        text = str(raw_command or "").strip()
-        cleaned = re.sub(r"[.!؟?،,]+$", "", text).strip().casefold()
-        if not cleaned:
+        # Skip single-intent fast-path for multi-clause / compound commands
+        if self._looks_compound_command(cleaned):
             return None
 
-        # 0. Immediate stop/cancel command (TTS, dictation, ongoing search)
-        norm_clean = normalize_command_text(cleaned)
-        if norm_clean in {normalize_command_text(w) for w in self._STOP_WORDS}:
+        # 3. Voxy UI Theme commands (flexible phrasing & word order)
+        if re.search(r"(?:دارك\s*مود|الدارك\s*مود|الوضع\s*الليلي|الوضع\s*المظلم|\bdark\s*mode\b)", cleaned) and not re.search(r"(?:ملف|فولدر|فايل|folder|file)", cleaned):
             res = self._empty_action()
-            res["intent"] = "stop_action"
-            res["confidence"] = 1.0
-            res["_discard_pending"] = True
-            return res
-
-        # 1. Merge with active pending_clarification / confirmation / selection
-        merged = self._try_pending_clarification_merge(text, cleaned)
-        if merged is not None:
-            return merged
-
-        # 2. Session recap
-        if norm_clean in {normalize_command_text(w) for w in self._RECAP_PHRASES}:
-            res = self._empty_action()
-            res["intent"] = "session_recap"
+            res["intent"] = "set_theme"
+            res["mode"] = "dark"
             res["confidence"] = 1.0
             return res
 
-        # 3. Direct spoken/written arithmetic expression -> calculate (opens/focuses Calculator & auto-evaluates)
-        math_expr = extract_math_expression(text)
-        if math_expr is not None:
+        if re.search(r"(?:لايت\s*مود|اللايت\s*مود|الوضع\s*النهاري|الوضع\s*الفاتح|\blight\s*mode\b)", cleaned) and not re.search(r"(?:ملف|فولدر|فايل|folder|file)", cleaned):
             res = self._empty_action()
-            res["intent"] = "calculate"
-            res["text"] = math_expr
-            res["target"] = "calculator"
-            res["confidence"] = 0.98
+            res["intent"] = "set_theme"
+            res["mode"] = "light"
+            res["confidence"] = 1.0
             return res
 
-        # 4. Close Voxy
+        # 4. Largest files + optional "where is it?"
+        num_cleaned = normalize_spoken_numbers(cleaned)
+        asks_where = bool(re.search(r"(?:موجود\s*فين|مكانه\s*فين|فين|الباث|المسار|مساره|في\s*انهي\s*فولدر|where)", cleaned))
+        if re.search(
+            r"(?:اكتر|أكتر|اكبر|أكبر|أضخم|اضخم)\s*(?:اول|أول)?\s*(?:\d+\s*)?(?:ملف|ملفات|فايل|فايلات|حاجات)|"
+            r"(?:ملفات|فايلات).*(?:ساحب|بتسحب|واخد|واخدة|تستهلك|بتستهلك).*(?:جيجا|ميجا|مساح|حجم)|"
+            r"(?:largest|biggest|heaviest)\s+(?:\d+\s+)?files?",
+            num_cleaned,
+        ):
+            res = self._empty_action()
+            res["intent"] = "find_largest_files"
+            m_count = re.search(r"\b(\d+)\b", num_cleaned)
+            if m_count:
+                res["amount"] = max(1, min(25, int(m_count.group(1))))
+            elif re.search(r"(?:اكبر|أكبر|largest|biggest)\s+(?:ملف|فايل|file)\b", num_cleaned):
+                res["amount"] = 1
+            else:
+                res["amount"] = 10
+            if asks_where:
+                res["mode"] = "with_path"
+            res["confidence"] = 0.99
+            return res
+
+        # 5. Follow-up "where is it?" / "what is its path?"
+        if re.match(
+            r"^(?:طب\s+|طيب\s+|هو\s+|هي\s+)?(?:موجود\s*فين|مكانه\s*فين|مكانها\s*فين|موجودين\s*فين|فين\s*(?:هو|هي|الملف|الفايل)?|في\s*انهي\s*(?:فولدر|مجلد|مكان)|(?:ايه|إيه)\s*(?:الباث|باث|المسار|مسار)(?:\s*(?:بتاعه|بتاعها|بتاعهم))?|where\s+is\s+(?:it|that|the\s+file)|what\s+is\s+(?:its|the)\s+path)$",
+            cleaned,
+        ):
+            res = self._empty_action()
+            res["intent"] = "locate_file"
+            res["confidence"] = 0.99
+            return res
+
+        # 6. Follow-up "summarize it"
+        if re.match(r"^(?:لخصه|لخصهولي|لخصها|لخصلي\s*(?:الملف|الفايل)|الفايل\s*ده\s*بيتكلم\s*عن\s*ايه|summarize\s+it)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "summarize_file"
+            res["confidence"] = 0.99
+            return res
+
+        # 7. Weather / Temperature queries (only fast-path generic/device queries; let LLM extract city names cleanly)
+        if re.search(
+            r"(?:درج[ةه]\s*الحرار[ةه]|حرار[ةه]\s*(?:الجو|النهارده|النهاردة|اليوم|الطقس|الجهاز|البروسيسور|المعالج)|"
+            r"(?:الطقس|الجو)\s*(?:عامل\s*ايه|اخباره\s*ايه|كام|النهارده|النهاردة|اليوم)?|"
+            r"\b(?:weather|temperature)\b)",
+            cleaned,
+        ) and not re.search(r"(?:افتح|شغل|open|search)", cleaned):
+            if not re.search(r"\b(?:في|in|at)\s+\S+", cleaned):
+                res = self._empty_action()
+                res["intent"] = "get_temperature"
+                res["target"] = "cpu" if re.search(r"(?:الجهاز|البروسيسور|المعالج|cpu|device)", cleaned) else None
+                res["confidence"] = 0.99
+                return res
+
+        # 8. System / Device info queries
+        if re.search(r"(?:المساحة\s*(?:الفاضية|المتاحة|المستخدمة|المستهلكة)|مساحة\s*(?:الجهاز|الهارد|القرص|التخزين)|free\s*space|disk\s*space|storage\s*(?:left|usage|info))", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_system_info"
+            res["target"] = "storage"
+            res["confidence"] = 0.99
+            return res
+
+        if re.search(r"(?:استهلاك\s*(?:الرام|الرامات|الميموري|البروسيسور|المعالج)|الرامات\s*كام|ram\s*usage|memory\s*usage|cpu\s*usage)", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_system_info"
+            res["target"] = "memory"
+            res["confidence"] = 0.99
+            return res
+
+        if re.search(r"(?:نسبة\s*البطارية|شحن\s*البطارية|البطارية\s*كام|battery\s*(?:level|status|percentage))", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_system_info"
+            res["target"] = "battery"
+            res["confidence"] = 0.99
+            return res
+
+        if re.search(r"(?:مواصفات\s*الجهاز|معلومات\s*الجهاز|حالة\s*الجهاز|system\s*info|device\s*info)", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_system_info"
+            res["target"] = "all"
+            res["confidence"] = 0.99
+            return res
+
+        # 9. Direct self-contained commands
         if re.match(r"^(close voxy|exit voxy|quit voxy|اقفل فوكسي|اخرج من فوكسي|مع السلامة يا فوكسي|باي باي يا فوكسي|اقفل البرنامج|اخرج من البرنامج)$", cleaned):
             res = self._empty_action()
             res["intent"] = "close_application"
@@ -393,7 +426,6 @@ class CommandUnderstanding:
             res["confidence"] = 1.0
             return res
 
-        # 5. Time, Date, Temperature, Running status, Undo
         if re.match(r"^(what time is it|time|the time|الساعة كام|الساعه كام|الوقت كام|كم الساعة|الوقت ايه)$", cleaned):
             res = self._empty_action()
             res["intent"] = "get_time"
@@ -406,15 +438,15 @@ class CommandUnderstanding:
             res["confidence"] = 1.0
             return res
 
-        if re.match(r"^(what is the temperature|temperature|weather temperature|درجة الحرارة كام|درجه الحراره كام|الحرارة كام|درجة الحرارة)$", cleaned):
-            res = self._empty_action()
-            res["intent"] = "get_temperature"
-            res["confidence"] = 1.0
-            return res
-
         if re.match(r"^(what is running( now)?|running now|active apps|active windows|running apps|running processes|ايه اللي شغال( دلوقتي)?|شغال ايه دلوقتي|البرامج الشغالة|البرامج الشغاله|التطبيقات المفتوحة|ايه مفتوح دلوقتي|البرامج المفتوحة)$", cleaned):
             res = self._empty_action()
             res["intent"] = "get_running_status"
+            res["confidence"] = 1.0
+            return res
+
+        if re.match(r"^(session recap|what did i do|recent actions|ملخص العمليات|عملت ايه لحد دلوقتي|عملت ايه النهاردة|ملخص الجلسة)$", cleaned):
+            res = self._empty_action()
+            res["intent"] = "get_session_recap"
             res["confidence"] = 1.0
             return res
 
@@ -424,7 +456,6 @@ class CommandUnderstanding:
             res["confidence"] = 1.0
             return res
 
-        # 6. Volume & navigation shortcuts
         if re.match(r".*(علي الصوت كتير|ارفع الصوت كتير|زود الصوت كتير|volume up a lot|turn it up a lot).*", cleaned):
             res = self._empty_action()
             res.update({"intent": "increase_volume", "amount": 25, "confidence": 0.99})
@@ -450,7 +481,7 @@ class CommandUnderstanding:
              {"intent": "increase_volume", "amount": 10}),
             (r"^(decrease volume|volume down|وطي الصوت|قلل الصوت|اخفض الصوت)$",
              {"intent": "decrease_volume", "amount": 10}),
-            (r"^(mute|mute volume|اكتم الصوت|كتم الصوت)$",
+            (r"^(mute|mute volume|اكتم الصوت|كتم الصوت|اسكت)$",
              {"intent": "mute"}),
             (r"^(unmute|unmute volume|شغل الصوت|الغي كتم الصوت|فك الكتم)$",
              {"intent": "unmute"}),
@@ -471,133 +502,114 @@ class CommandUnderstanding:
                 res["confidence"] = 0.99
                 return res
 
-        return None
-
-    # =====================================
-    # COMPACT CONTEXT FOR GROQ (< 8K TPM)
-    # =====================================
-
-    def _compact_context_json(self) -> str:
-        """Build a minimal, token-efficient context JSON for Groq."""
-        ctx = {}
-        for k in (
-            "last_intent", "last_target", "last_query", "last_platform",
-            "last_web_search_query", "last_video_search_query",
-            "last_application", "last_website", "current_directory",
+        calc_prefix_match = re.match(
+            r"^(?:في|على|بـ)?\s*(?:ال)?(?:كالكوليتر|كالكوليتور|كلولاتر|آلة الحاسبة|الآلة الحاسبة|حاسبة|الحاسبة|calculator|calc)\s+(.+)$",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        math_src = calc_prefix_match.group(1).strip() if calc_prefix_match else cleaned
+        math_pre = re.sub(r"(?:^|\s)(?:ناقص|نقص|ناقصة|ماينس|ماينص|طرح|minus)(?=\s|\d|$)", " - ", math_src, flags=re.IGNORECASE)
+        math_norm = normalize_spoken_math(math_pre)
+        math_body = re.sub(
+            r"^(?:احسب|احسبي|اكتب|اكتبي|calculate|calc|what is|كم|كام)\s+",
+            "",
+            math_norm,
+            flags=re.IGNORECASE,
+        ).strip()
+        math_body = re.sub(
+            r"\s*(?:بتساوي\s*كام|بتسوي\s*كام|يساوي\s*كام|تساوي\s*كام|كام|=)\s*$",
+            "",
+            math_body,
+            flags=re.IGNORECASE,
+        ).strip()
+        expr_compact = re.sub(r"\s+", "", math_body)
+        if (
+            expr_compact
+            and re.fullmatch(r"[0-9+\-*/().^%√]+", expr_compact)
+            and re.search(r"[+\-*/^√]", expr_compact)
+            and len(re.findall(r"\d+", expr_compact)) >= 2
         ):
-            val = self.conversation_context.get(k)
-            if val:
-                ctx[k] = str(val)[:120]
+            if calc_prefix_match:
+                sw = self._empty_action()
+                sw["intent"] = "switch_application"
+                sw["target"] = "calculator"
+                sw["confidence"] = 0.99
+                tp = self._empty_action()
+                tp["intent"] = "type_text"
+                tp["text"] = expr_compact + "="
+                tp["confidence"] = 0.99
+                return {
+                    "intent": "type_text",
+                    "confidence": 0.99,
+                    "needs_clarification": False,
+                    "actions": [sw, tp],
+                }
+            res = self._empty_action()
+            res["intent"] = "type_text"
+            res["text"] = expr_compact + "="
+            res["confidence"] = 0.99
+            return res
 
-        if self.conversation_context.get("has_pending_confirmation"):
-            ctx["has_pending_confirmation"] = True
-            q = self.conversation_context.get("pending_confirmation_question")
-            if q:
-                ctx["pending_confirmation_question"] = str(q)[:160]
-
-        if self.conversation_context.get("has_pending_file_selection"):
-            ctx["has_pending_file_selection"] = True
-            if self.conversation_context.get("pending_operation"):
-                ctx["pending_operation"] = self.conversation_context["pending_operation"]
-            cands = self.conversation_context.get("pending_file_candidates") or []
-            if cands:
-                # Cap to 8 concise entries to keep request well under TPM limits
-                ctx["pending_file_candidates"] = [str(c)[:100] for c in cands[:8]]
-
-        pc = self.get_pending_clarification()
-        if pc and not ctx.get("has_pending_confirmation") and not ctx.get("has_pending_file_selection"):
-            ctx["pending_clarification"] = {
-                "orig": str(pc.get("original_utterance") or "")[:100],
-                "partial": pc.get("partial_intent"),
-            }
-
-        return json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))
+        return None
 
     # =====================================
     # UNDERSTAND COMMAND
     # =====================================
 
-    def understand(self, command, extra_vocab=None):
-        if self.is_ignorable_noise(command):
-            res = self._empty_action()
-            res["intent"] = "ignored_noise"
-            res["confidence"] = 0.0
-            res["needs_clarification"] = False
-            res["response_text"] = None
-            res["spoken_feedback"] = None
-            res["detected_language"] = detect_language(str(command or "")) or "en"
-            res["actions"] = []
-            return res
+    def understand(self, command, active_items=None):
+        if not command or not str(command).strip():
+            return self._clarification("I didn't hear a command. Please repeat it.")
 
-        raw_text = str(command).strip()
-        if not raw_text.startswith("[Follow-up context"):
-            self.conversation_context["last_raw_command"] = raw_text
+        raw_str = str(command).strip()
+        has_pending = self._has_active_pending_state()
+        is_followup_wrapped = raw_str.startswith("[Follow-up context")
 
-        discard_pending = False
-        fast_result = self._try_fast_path(raw_text)
-        if isinstance(fast_result, dict) and "_reparse_text" in fast_result:
-            discard_pending = bool(fast_result.get("_discard_pending"))
-            raw_text = fast_result["_reparse_text"]
-            fast_result = self._try_fast_path(raw_text)
+        was_autocorrected = False
+        effective_input = raw_str
+        if not has_pending and not is_followup_wrapped:
+            corrected, was_autocorrected = autocorrect_command(
+                raw_str,
+                extra_terms=self.cache.get_cached_phrases(),
+                active_items=active_items,
+            )
+            if was_autocorrected:
+                effective_input = corrected
+                print(f"[AutoCorrect] '{raw_str}' -> '{effective_input}'", flush=True)
 
+        # 1. Fast-path local router (< 1ms)
+        fast_result = self._try_fast_path(effective_input)
         if fast_result is not None:
-            if fast_result.get("_discard_pending"):
-                discard_pending = True
-            elif (
-                (self.get_pending_clarification() is not None
-                 or self.conversation_context.get("has_pending_confirmation")
-                 or self.conversation_context.get("has_pending_file_selection"))
-                and fast_result.get("intent") not in ("confirm_action", "select_search_result")
-            ):
-                # User issued an unrelated self-contained fast-path command -> discard stale clarification
+            if fast_result.get("intent") != "confirm_action":
                 self.clear_pending_clarification()
-                self.set_pending_confirmation(False)
-                self.set_pending_file_selection(False)
-                discard_pending = True
-
-            fast_result.pop("_discard_pending", None)
-            if discard_pending:
-                fast_result["_discard_pending_clarification"] = True
-            self._prepare_voice_metadata(fast_result, raw_text)
+            fast_result["_was_autocorrected"] = was_autocorrected
+            self._prepare_voice_metadata(fast_result, effective_input)
             self._update_context(fast_result)
             print("[VOXY FAST-PATH UNDERSTANDING]")
             print(json.dumps(fast_result, ensure_ascii=False, indent=2))
             return fast_result
 
-        # Check project-wide JSON command cache ONLY when no pending state & no context-dependent pronouns
-        has_pending_any = bool(
-            self.get_pending_clarification()
-            or self.conversation_context.get("has_pending_confirmation")
-            or self.conversation_context.get("has_pending_file_selection")
+        # 2. Local JSON command cache lookup (< 1ms, skips Groq API)
+        if not has_pending and not is_followup_wrapped:
+            cached = self.cache.lookup(effective_input)
+            if cached is not None:
+                cached = self._normalize_result(cached)
+                cached["_cache_hit"] = True
+                cached["_was_autocorrected"] = was_autocorrected
+                self._prepare_voice_metadata(cached, effective_input)
+                self._update_context(cached)
+                print("[VOXY CACHE HIT]")
+                print(json.dumps(cached, ensure_ascii=False, indent=2))
+                return cached
+
+        llm_input = normalize_spoken_numbers(effective_input)
+
+        # 3. Groq LLM understanding (single pass)
+        context = self._compact_context_for_llm()
+        user_prompt = (
+            f"Context: {context}\n"
+            f"Command: {llm_input}\n"
+            "Return JSON only."
         )
-        effective_command = raw_text
-        if not has_pending_any and not self.cache.has_context_dependency(raw_text):
-            corrected, ambiguous_cands = self.cache.auto_correct(raw_text, extra_vocab=extra_vocab)
-            if ambiguous_cands and len(ambiguous_cands) >= 2:
-                lang = detect_language(raw_text)
-                opts = " أم ".join(ambiguous_cands[:2]) if lang == "ar" else " or ".join(ambiguous_cands[:2])
-                msg = f"هل تقصدين {opts}؟" if lang == "ar" else f"Did you mean {opts}?"
-                self.set_pending_clarification(
-                    original_utterance=raw_text,
-                    partial_intent=None,
-                    context={"kind": "typo_disambiguation"},
-                    candidates=ambiguous_cands[:2],
-                )
-                return self._clarification(msg)
-            effective_command = corrected
-
-            cached_payload, matched_key = self.cache.lookup(effective_command, extra_vocab=extra_vocab)
-            if cached_payload is not None:
-                cached_result = self._normalize_result(cached_payload)
-                cached_result["_from_cache"] = True
-                cached_result["_cache_key"] = matched_key
-                self._prepare_voice_metadata(cached_result, raw_text)
-                self._update_context(cached_result)
-                print(f"[VOXY CACHE HIT] key={matched_key!r}")
-                return cached_result
-
-        context_str = self._compact_context_json()
-        user_prompt = f"Ctx:{context_str}\nCmd:{effective_command}"
 
         try:
             completion = self.client.chat.completions.create(
@@ -607,107 +619,45 @@ class CommandUnderstanding:
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0,
-                max_tokens=450,
+                max_tokens=1500,
                 response_format={"type": "json_object"},
             )
 
             raw_response = completion.choices[0].message.content
-            parsed = json.loads(raw_response)
-            if isinstance(parsed, list):
-                parsed = {"intent": "unknown", "actions": parsed, "confidence": 0.8}
+            result = json.loads(raw_response)
 
-            result = self._normalize_result(parsed)
-            # If Groq returns 400 json_validate_failed or empty failed_generation,
-            # fall back to deterministic parsing/cache instead of Needs Clarification
-            if result.get("intent") == "unknown" and result.get("confidence", 0) < 0.3:
-                # Check if this is a Groq validation failure we can recover from
-                if result.get("_groq_error") == "400 json_validate_failed":
-                    # Fall back to cache lookup and deterministic parsing
-                    effective_command = raw_text
-                    has_pending_any = bool(
-                        self.get_pending_clarification()
-                        or self.conversation_context.get("has_pending_confirmation")
-                        or self.conversation_context.get("has_pending_file_selection")
-                    )
-                    if not has_pending_any and not self.cache.has_context_dependency(raw_text):
-                        corrected, ambiguous_cands = self.cache.auto_correct(raw_text, extra_vocab=extra_vocab)
-                        if ambiguous_cands and len(ambiguous_cands) >= 2:
-                            lang = detect_language(raw_text)
-                            opts = " أم ".join(ambiguous_cands[:2]) if lang == "ar" else " or ".join(ambiguous_cands[:2])
-                            msg = f"هل تقصدين {opts}؟" if lang == "ar" else f"Did you mean {opts}?"
-                            self.set_pending_clarification(
-                                original_utterance=raw_text,
-                                partial_intent=None,
-                                context={"kind": "typo_disambiguation"},
-                                candidates=ambiguous_cands[:2],
-                            )
-                            return self._clarification(msg)
-                        effective_command = corrected
-                    cached_payload, matched_key = self.cache.lookup(effective_command, extra_vocab=extra_vocab)
-                    if cached_payload is not None:
-                        cached_result = self._normalize_result(cached_payload)
-                        cached_result["_from_cache"] = True
-                        cached_result["_cache_key"] = matched_key
-                        self._prepare_voice_metadata(cached_result, raw_text)
-                        self._update_context(cached_result)
-                        print(f"[VOXY CACHE HIT after Groq fallback] key={matched_key!r}")
-                        # Ensure calculate triggers evaluation
-                        if cached_result.get("intent") == "calculate":
-                            cached_result["target"] = "calculator"
-                            cached_result["needs_clarification"] = False
-                        return cached_result
-                
-                # If still unknown after fallback, return pending clarification
-                lang = detect_language(raw_text)
+            result = self._normalize_result(result)
+            if (
+                not result.get("needs_clarification")
+                and not result.get("actions")
+                and result.get("intent") not in ("conversational_response", "confirm_action")
+                and (result.get("intent") == "unknown" or float(result.get("confidence") or 0.0) < 0.45)
+            ):
+                lang = "ar" if _ARABIC_CHAR_RE.search(effective_input) else (detect_language(effective_input) or "ar")
                 msg = (
                     "مسمعتش بوضوح، ممكن تعيدي تاني؟"
                     if lang == "ar"
                     else "I didn't catch that clearly. Could you please repeat?"
                 )
-                self.set_pending_clarification(
-                    original_utterance=raw_text,
-                    partial_intent=None,
-                    context={"kind": "unclear_command"},
-                    candidates=[],
-                )
-                return self._clarification(msg)
-                lang = detect_language(raw_text)
-                msg = (
-                    "مسمعتش بوضوح، ممكن تعيدي تاني؟"
-                    if lang == "ar"
-                    else "I didn't catch that clearly. Could you please repeat?"
-                )
-                self.set_pending_clarification(
-                    original_utterance=raw_text,
-                    partial_intent=result if result.get("intent") != "unknown" else None,
-                    context={"kind": "unclear_command"},
-                    candidates=[],
-                )
+                self.set_pending_clarification(raw_str, msg)
                 return self._clarification(msg)
 
-            # If Groq asks for clarification (e.g., missing destination), store pending_clarification
+            self._restore_name_case(result, effective_input)
+            self._apply_video_context(result)
+            self._prepare_voice_metadata(result, effective_input)
+            self._update_context(result)
+
             if result.get("needs_clarification"):
                 self.set_pending_clarification(
-                    original_utterance=raw_text,
-                    partial_intent={k: v for k, v in result.items() if v is not None and k != "actions"},
-                    context={"kind": "llm_clarification"},
-                    candidates=[],
+                    raw_str,
+                    result.get("response_text") or "Please clarify.",
+                    partial_intent=result.get("intent"),
                 )
-            elif has_pending_any:
-                res_intent = result.get("intent")
-                if res_intent not in ("confirm_action", "select_search_result"):
-                    # Completely unrelated self-contained new command -> auto-discard pending_clarification
-                    self.clear_pending_clarification()
-                    self.set_pending_confirmation(False)
-                    self.set_pending_file_selection(False)
-                    result["_discard_pending_clarification"] = True
+            else:
+                self.clear_pending_clarification()
 
-            self._restore_name_case(result, raw_text)
-            self._apply_video_context(result)
-            self._prepare_voice_metadata(result, raw_text)
-            self._update_context(result)
-            if discard_pending:
-                result["_discard_pending_clarification"] = True
+            result["_was_autocorrected"] = was_autocorrected
+            result["_cache_hit"] = False
 
             print("[VOXY UNDERSTANDING]")
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -716,60 +666,59 @@ class CommandUnderstanding:
 
         except Exception as error:
             print("[VOXY UNDERSTANDING ERROR]", error)
-            return self._clarification(
-                "I couldn't process that command. Please try again."
-            )
+            return self._clarification("I couldn't process that command. Please try again.")
 
-    def cache_command(self, raw_command: str, payload: dict) -> bool:
-        """Persist a cleanly executed command into the project-wide JSON cache."""
-        if not isinstance(payload, dict) or payload.get("_from_cache"):
+    def record_execution_outcome(self, raw_command: str, structured_json: dict, success: bool):
+        if not success or not isinstance(structured_json, dict):
             return False
-        return self.cache.store(raw_command, payload)
-
-    def invalidate_cache(self, raw_command: str) -> bool:
-        """Remove a command from the cache after runtime error or immediate user correction."""
-        return self.cache.invalidate(raw_command)
+        if structured_json.get("_cache_hit"):
+            return False
+        was_autocorrected = bool(structured_json.get("_was_autocorrected", False))
+        has_pending = self._has_active_pending_state()
+        if not self.cache.is_cache_eligible(
+            raw_command,
+            structured_json,
+            was_autocorrected=was_autocorrected,
+            has_pending_state=has_pending,
+        ):
+            return False
+        return self.cache.store(raw_command, structured_json)
 
     def _prepare_voice_metadata(self, result, command):
-        """Attach detected language and speakable response_text for TTS feedback."""
-        result["detected_language"] = detect_language(str(command)) or "en"
+        cmd_str = str(command or "")
+        if _ARABIC_CHAR_RE.search(cmd_str):
+            result["detected_language"] = "ar"
+        else:
+            det = detect_language(cmd_str)
+            result["detected_language"] = det if det in ("ar", "en") else "ar"
         if result.get("response_text"):
             result["spoken_feedback"] = clean_text(result["response_text"])
         else:
             result["spoken_feedback"] = None
 
-    # =====================================
-    # ACTION DEFAULTS
-    # =====================================
-
     def _restore_name_case(self, result, command):
-        """Keep file/folder names exactly as the user wrote them."""
         text = str(command)
         actions = result.get("actions") or [result]
 
         for action in actions:
-            if not isinstance(action, dict):
-                continue
             if action.get("intent") not in (
                 "create_structure", "start_dictation", "delete_item", "trash_item",
                 "restore_item", "open_local_file", "list_directory", "move_item",
-                "copy_item", "rename_item", "get_metadata", "edit_text_file",
-                "compare_files", "merge_files", "annotate_pdf",
-                "search_files", "zip_items", "unzip_archive", "scaffold_folder",
-                "organize_folder", "pin_folder", "find_duplicates"
+                "copy_item", "rename_item", "get_metadata", "get_file_info",
+                "locate_file", "summarize_file", "edit_text_file",
+                "compare_text_files", "merge_text_files", "annotate_pdf",
+                "search_files", "search_file_content", "zip_items", "unzip_archive",
+                "scaffold_folder", "organize_folder", "pin_folder", "find_duplicates"
             ):
                 continue
 
             for field in (
                 "folder_name", "file_name", "target", "parent_folder",
-                "source_path", "destination_path", "secondary_target",
-                "new_name", "bookmark_name"
+                "source_path", "destination_path", "new_name", "bookmark_name"
             ):
                 value = action.get(field)
-
                 if isinstance(value, str) and value:
                     index = text.casefold().find(value.casefold())
-
                     if index != -1:
                         action[field] = text[index:index + len(value)]
 
@@ -796,7 +745,6 @@ class CommandUnderstanding:
             "content": None,
             "source_path": None,
             "destination_path": None,
-            "secondary_target": None,
             "new_name": None,
             "color": None,
             "mode": None,
@@ -812,131 +760,64 @@ class CommandUnderstanding:
             "needs_clarification": False
         }
 
-    # =====================================
-    # NORMALIZE RESULT
-    # =====================================
-
     def _normalize_action(self, action):
         if not isinstance(action, dict):
             action = {}
-
         normalized = self._empty_action()
         normalized.update(action)
 
         allowed_intents = {
-            "open_application",
-            "close_application",
-            "switch_application",
-            "open_website",
-            "search_web",
-            "search_video",
-            "play_video",
-            "open_local_file",
-            "select_search_result",
-            "list_directory",
-            "click",
-            "click_element",
-            "type_text",
-            "type_into_element",
-            "press_key",
-            "scroll",
-            "go_back",
-            "go_forward",
-            "go_home",
-            "increase_volume",
-            "decrease_volume",
-            "set_volume",
-            "mute",
-            "unmute",
-            "create_structure",
-            "start_dictation",
-            "delete_item",
-            "trash_item",
-            "restore_item",
-            "list_trash",
-            "empty_trash",
-            "move_item",
-            "copy_item",
-            "rename_item",
-            "get_metadata",
-            "edit_text_file",
-            "compare_files",
-            "merge_files",
-            "annotate_pdf",
-            "calculate",
-            "session_recap",
-            "stop_action",
-            "undo_last_action",
-            "get_running_status",
-            "get_time",
-            "get_date",
-            "get_temperature",
-            "search_files",
-            "zip_items",
-            "unzip_archive",
-            "scaffold_folder",
-            "organize_folder",
-            "pin_folder",
-            "find_duplicates",
-            "confirm_action",
-            "conversational_response",
-            "unknown"
+            "open_application", "close_application", "switch_application",
+            "open_website", "search_web", "search_video", "play_video",
+            "open_local_file", "select_search_result", "list_directory",
+            "click", "click_element", "type_text", "type_into_element",
+            "press_key", "list_ui_elements", "scroll", "go_back", "go_forward",
+            "go_home", "increase_volume", "decrease_volume", "set_volume",
+            "mute", "unmute", "create_structure", "start_dictation",
+            "delete_item", "trash_item", "restore_item", "list_trash",
+            "empty_trash", "move_item", "copy_item", "rename_item",
+            "get_metadata", "get_file_info", "locate_file", "summarize_file",
+            "edit_text_file", "compare_text_files", "merge_text_files",
+            "annotate_pdf", "undo_last_action", "get_running_status",
+            "get_system_info", "find_largest_files", "set_theme",
+            "get_time", "get_date", "get_temperature", "get_session_recap",
+            "search_files", "search_file_content", "zip_items", "unzip_archive",
+            "scaffold_folder", "organize_folder", "pin_folder", "find_duplicates",
+            "confirm_action", "conversational_response", "unknown"
         }
 
         if normalized["intent"] not in allowed_intents:
             normalized["intent"] = "unknown"
 
         try:
-            normalized["confidence"] = float(
-                normalized.get("confidence") or 0.0
-            )
+            normalized["confidence"] = float(normalized.get("confidence") or 0.0)
         except (TypeError, ValueError):
             normalized["confidence"] = 0.0
 
-        normalized["confidence"] = max(
-            0.0,
-            min(1.0, normalized["confidence"])
-        )
-
-        normalized["needs_clarification"] = bool(
-            normalized.get("needs_clarification", False)
-        )
-
+        normalized["confidence"] = max(0.0, min(1.0, normalized["confidence"]))
+        normalized["needs_clarification"] = bool(normalized.get("needs_clarification", False))
         return normalized
 
     def _normalize_result(self, result):
         if not isinstance(result, dict):
-            return self._clarification(
-                "I couldn't understand that command."
-            )
-
+            return self._clarification("I couldn't understand that command.")
         normalized = self._normalize_action(result)
         raw_actions = result.get("actions", [])
         if not isinstance(raw_actions, list):
             raw_actions = []
-
         normalized["actions"] = [
             self._normalize_action(action)
             for action in raw_actions
             if isinstance(action, dict)
         ]
-
         return normalized
-
-    # =====================================
-    # VIDEO CONTEXT
-    # =====================================
 
     def _apply_video_context(self, result):
         actions = result.get("actions") or [result]
         previous_search = self.conversation_context.get("last_video_search_query")
-
         for action in actions:
-            if not isinstance(action, dict):
-                continue
             if action.get("intent") != "play_video":
                 continue
-
             if action.get("selection") is not None and not action.get("query"):
                 if previous_search:
                     action["query"] = previous_search
@@ -945,35 +826,22 @@ class CommandUnderstanding:
                     result["needs_clarification"] = True
                     result["response_text"] = "Which video would you like me to play?"
 
-    # =====================================
-    # UPDATE CONTEXT
-    # =====================================
-
     def _update_context(self, result):
         actions = result.get("actions") or [result]
-
         for action in actions:
-            if not isinstance(action, dict):
-                continue
             intent = action.get("intent")
             target = action.get("target") or action.get("file_name")
             query = action.get("query")
             platform = action.get("platform")
 
             if intent in ("search_video", "search_web"):
-                if query and (
-                    intent == "search_video"
-                    or str(platform or "").lower() in ("youtube", "يوتيوب")
-                ):
+                if query and (intent == "search_video" or str(platform or "").lower() in ("youtube", "يوتيوب")):
                     self.conversation_context["last_video_search_query"] = query
                 elif query and intent == "search_web":
                     self.conversation_context["last_web_search_query"] = query
 
-            if intent in ("open_application", "close_application", "switch_application"):
-                if target:
-                    self.conversation_context["last_application"] = target
-            elif intent == "calculate":
-                self.conversation_context["last_application"] = "calculator"
+            if intent in ("open_application", "close_application") and target:
+                self.conversation_context["last_application"] = target
 
             if intent == "open_website" and target:
                 self.conversation_context["last_website"] = target
@@ -982,17 +850,12 @@ class CommandUnderstanding:
                 self.conversation_context["last_screen_element"] = target
 
             self.conversation_context["last_intent"] = intent
-
             if target is not None:
                 self.conversation_context["last_target"] = target
             if query is not None:
                 self.conversation_context["last_query"] = query
             if platform is not None:
                 self.conversation_context["last_platform"] = platform
-
-    # =====================================
-    # CLARIFICATION
-    # =====================================
 
     def _clarification(self, message):
         result = self._empty_action()
@@ -1001,7 +864,7 @@ class CommandUnderstanding:
         result["needs_clarification"] = True
         result["response_text"] = message
         result["spoken_feedback"] = clean_text(message)
-        result["detected_language"] = detect_language(message) or "en"
+        result["detected_language"] = "ar" if _ARABIC_CHAR_RE.search(message) else (detect_language(message) or "ar")
         result["actions"] = []
         return result
 

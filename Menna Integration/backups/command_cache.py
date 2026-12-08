@@ -1,12 +1,5 @@
-"""Project-wide local JSON command cache with unified Arabic/English normalization
-and fuzzy auto-correction for Voxy.
-
-Covers all domains (Applications, Browser/Sites, System Controls, and Files).
-Loads into memory at startup for sub-millisecond lookups and writes to disk
-only when new cache-eligible commands are added.
-"""
-
-from __future__ import annotations
+#!/usr/bin/env python3
+"""Unified project-wide local JSON command cache & smart dynamic auto-corrector for Voxy."""
 
 import copy
 import difflib
@@ -14,381 +7,523 @@ import json
 import os
 import re
 import threading
+import unicodedata
 from pathlib import Path
 
-from name_resolver import (
-    ALIAS_MAP,
-    contains_arabic,
-    extract_math_expression,
-    normalize_text,
-    transliterate_arabic_to_english,
+try:
+    from name_resolver import BilingualNameResolver
+except Exception:
+    BilingualNameResolver = None
+
+
+_ARABIC_MARKS = re.compile(
+    r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]"
 )
 
-_PUNCT_RE = re.compile(r"[.!؟?،,؛;:\"'()\[\]{}]+")
+_ARABIC_UNIFY = str.maketrans({
+    "أ": "ا",
+    "إ": "ا",
+    "آ": "ا",
+    "ٱ": "ا",
+    "ى": "ي",
+    "ئ": "ي",
+    "ؤ": "و",
+    "ة": "ه",
+    "ی": "ي",
+    "ک": "ك",
+})
 
-# Pronouns / deictic / correction markers that depend on ephemeral context
-_CONTEXT_DEPENDENT_TOKENS = {
-    "it", "this", "that", "these", "those", "there", "them", "him", "her",
-    "its", "their", "same", "previous", "last", "first", "second", "third",
-    "instead", "another", "wrong",
-    "ده", "دي", "دول", "دا", "هنا", "هناك", "كده", "كدا", "نفس", "تاني",
-    "الاول", "الاولي", "التاني", "التانيه", "التالت", "التالته", "الاخير",
-    "بدل", "قصدي", "مش", "لا", "لأ", "غلط", "عليه", "عليها", "فيه", "فيها",
-    "منه", "منها", "له", "لها",
-    "افتحه", "افتحيه", "اقفله", "اقفليه", "شغله", "شغليه",
-    "عدله", "عدليه", "انقله", "انقليه", "غيره", "غيريه", "بدله", "بدليه",
-    "انسخه", "انسخيه", "امسحه", "امسحيه", "احذفه", "احذفيه",
+_PUNCT_RE = re.compile(r"[^\w\s\u0600-\u06FF.+\-*/=]")
+_EDGE_PUNCT_RE = re.compile(r"^[\"'`.,!؟?،؛:()\[\]{}]+|[\"'`.,!؟?،؛:()\[\]{}]+$")
+
+_CORE_COMMAND_WORDS = {
+    "افتح", "اقفل", "شغل", "دور", "ابحث", "انزل", "اطلع", "علي", "وطي",
+    "الصوت", "اكتم", "فك", "اعمل", "فولدر", "ملف", "فايل", "انسخ", "انقل", "غير",
+    "امسح", "احذف", "رجع", "رتب", "نظم", "اضغط", "لخص", "قارن", "ادمج",
+    "الساعة", "التاريخ", "الحرارة", "الطقس", "تراجع", "الغي", "خلاص", "فوكسي",
+    "الحاسبة", "الكالكوليتر", "نوتباد", "النوتباد", "ناقص", "نقص", "زائد", "على", "في",
+    "موجود", "فين", "مكانه", "مساره", "الباث", "متكررة", "متشابهة", "محتوى",
+    "سلة", "المهملات", "داونلودز", "دوكيومنتس", "ديسكتوب", "هوم",
+    "open", "close", "switch", "scroll", "volume", "mute", "unmute",
+    "search", "create", "folder", "file", "delete", "trash", "restore",
+    "rename", "copy", "move", "time", "date", "temperature", "weather",
+    "undo", "voxy", "summarize", "duplicates", "organize", "zip", "unzip",
+    "downloads", "documents", "desktop", "pictures", "music", "videos", "home",
 }
 
-# Destructive / one-off / free-form intents that must never be cached
-_NON_CACHEABLE_INTENTS = {
+_CONTEXT_PRONOUN_RE = re.compile(
+    r"\b(?:it|this|that|them|there|here|same|previous|last one|"
+    r"اقفله|اقفلها|افتحه|افتحها|امسحه|امسحها|انقله|انسخه|"
+    r"شغله|شغلها|عليه|عليها|نفس المكان|اللي فات|ده|دي|هنا|"
+    r"لخصه|لخصهولي|مكانه|مساره|فين)\b",
+    re.IGNORECASE,
+)
+
+_UNCACHEABLE_INTENTS = {
     "unknown",
-    "ignored_noise",
-    "confirm_action",
-    "cancel_action",
-    "stop_action",
     "conversational_response",
-    "start_dictation",
-    "select_search_result",
+    "confirm_action",
     "delete_item",
     "trash_item",
     "empty_trash",
-    "find_duplicates",
-    "organize_folder",
+    "start_dictation",
+    "type_text",
+    "type_into_element",
+    "edit_text_file",
     "undo_last_action",
-    "session_recap",
-    "compare_files",
-    "merge_files",
+    "select_search_result",
+    "locate_file",
+    "summarize_file",
+    "find_duplicates",
+    "get_temperature",
 }
 
-# Known vocabulary for token-level and phrase-level typo auto-correction
-_KNOWN_APPS_AND_SITES = {
-    "calculator", "gnome-calculator", "firefox", "chrome", "google chrome",
-    "terminal", "files", "nautilus", "vscode", "vs code", "code",
-    "libreoffice", "writer", "calc", "vlc", "spotify", "settings",
-    "notepad", "gedit", "youtube", "google", "github", "gmail", "chatgpt",
-    "facebook", "twitter", "instagram", "linkedin", "reddit", "wikipedia",
-    "الحاسبه", "اله حاسبه", "فايرفوكس", "كروم", "جوجل كروم",
-    "الترمينال", "الملفات", "الاعدادات", "يوتيوب", "جوجل", "فيسبوك",
-    "جيميل", "جيت هاب", "واتساب", "تليجرام",
-}
+_TEMPLATE_SLOT_FIELDS = ("target", "folder_name", "file_name", "query")
 
-_KNOWN_ACTION_VERBS = {
-    "open", "close", "switch", "search", "play", "list", "show", "create",
-    "make", "move", "copy", "rename", "delete", "trash", "restore", "compare",
-    "merge", "zip", "unzip", "extract", "organize", "pin", "unpin", "scroll",
-    "increase", "decrease", "volume", "mute", "unmute", "click", "type",
-    "calculate", "inspect", "metadata", "details", "undo", "recap", "stop",
-    "افتح", "اقفل", "شغل", "ابحث", "دور", "اعرض", "اعمل", "انشي", "انقل",
-    "انسخ", "غير", "امسح", "احذف", "رجع", "استرجع", "قارن", "ادمج", "اضغط",
-    "فك", "نظم", "ثبت", "انزل", "اطلع", "علي", "وطي", "اكتم", "احسب",
-}
-
-_KNOWN_FOLDER_WORDS = set(ALIAS_MAP.keys()) | {
-    normalize_text(v) for vals in ALIAS_MAP.values() for v in vals
-}
-
-_KNOWN_SYSTEM_PHRASES = {
-    "what time is it", "what is the date", "what is the temperature",
-    "what is running", "increase volume", "decrease volume", "mute", "unmute",
-    "scroll down", "scroll up", "go back", "go forward", "undo",
-    "الساعه كام", "تاريخ النهارده", "درجه الحراره كام", "ايه اللي شغال",
-    "علي الصوت", "وطي الصوت", "اكتم الصوت", "شغل الصوت",
-    "انزل تحت", "اطلع فوق", "ارجع", "تراجع",
-}
+_DYNAMIC_VOCAB_CACHE: set[str] | None = None
+_DYNAMIC_VOCAB_LOCK = threading.Lock()
 
 
 def normalize_command_text(text: str) -> str:
-    """Unified Arabic/English normalization for command cache keys."""
-    if not text:
+    """Unified Arabic/English normalization for cache keys and comparisons."""
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    s = _ARABIC_MARKS.sub("", s)
+    s = s.translate(_ARABIC_UNIFY)
+    s = re.sub(r"\.(?=\s|$)", "", s)
+    s = _PUNCT_RE.sub(" ", s)
+    s = s.casefold().strip()
+    return re.sub(r"\s+", " ", s)
+
+
+def _clean_vocab_token(tok: str) -> str:
+    t = _EDGE_PUNCT_RE.sub("", normalize_command_text(tok)).strip()
+    if not t or t.isdigit() or len(t) < 3:
         return ""
-    s = _PUNCT_RE.sub(" ", str(text))
-    return normalize_text(s)
+    return t
+
+
+def _phonetic_key(word: str) -> str:
+    w = _clean_vocab_token(word)
+    if not w:
+        return ""
+    if re.search(r"[\u0600-\u06FF]", w):
+        trans = str.maketrans({
+            "ط": "ت", "ق": "ك", "ظ": "ز", "ذ": "ز",
+            "ص": "س", "ض": "د", "ث": "س",
+        })
+        w = w.translate(trans)
+        if len(w) > 3:
+            w = w[0] + re.sub(r"[اوي]", "", w[1:])
+        return w
+    w = re.sub(r"(.)\1+", r"\1", w)
+    w = w.replace("ph", "f").replace("ck", "k").replace("qu", "kw")
+    if len(w) > 3:
+        w = w[0] + re.sub(r"[aeiouyh]", "", w[1:])
+    return w
+
+
+def _build_dynamic_vocabulary() -> set[str]:
+    """Discover vocabulary automatically from .desktop apps, name_resolver, and Home folders."""
+    global _DYNAMIC_VOCAB_CACHE
+    with _DYNAMIC_VOCAB_LOCK:
+        if _DYNAMIC_VOCAB_CACHE is not None:
+            return set(_DYNAMIC_VOCAB_CACHE)
+
+        vocab = set(_CORE_COMMAND_WORDS)
+
+        if BilingualNameResolver is not None:
+            try:
+                resolver = BilingualNameResolver()
+                for eng, ar_list in resolver.aliases.items():
+                    for tok in str(eng).split():
+                        ct = _clean_vocab_token(tok)
+                        if ct:
+                            vocab.add(ct)
+                    for ar in ar_list:
+                        for tok in str(ar).split():
+                            ct = _clean_vocab_token(tok)
+                            if ct:
+                                vocab.add(ct)
+            except Exception:
+                pass
+
+        desktop_dirs = (
+            Path("/usr/share/applications"),
+            Path("/usr/local/share/applications"),
+            Path("/var/lib/snapd/desktop/applications"),
+            Path("/var/lib/flatpak/exports/share/applications"),
+            Path.home() / ".local/share/applications",
+        )
+        for d in desktop_dirs:
+            if not d.is_dir():
+                continue
+            try:
+                for df in d.glob("*.desktop"):
+                    stem_tok = _clean_vocab_token(df.stem)
+                    if stem_tok:
+                        vocab.add(stem_tok)
+                    try:
+                        for line in df.read_text(encoding="utf-8", errors="ignore").splitlines()[:20]:
+                            if line.startswith("Name="):
+                                app_name = line.split("=", 1)[1].strip()
+                                for tok in re.split(r"[\s\-_]+", app_name):
+                                    ct = _clean_vocab_token(tok)
+                                    if ct:
+                                        vocab.add(ct)
+                                break
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+
+        try:
+            for entry in Path.home().iterdir():
+                if not entry.name.startswith("."):
+                    for tok in re.split(r"[\s\-_.]+", entry.name):
+                        ct = _clean_vocab_token(tok)
+                        if ct:
+                            vocab.add(ct)
+        except OSError:
+            pass
+
+        _DYNAMIC_VOCAB_CACHE = vocab
+        return set(vocab)
+
+
+def _best_vocab_match(
+    token: str,
+    vocab: set[str],
+    phonetic_map: dict[str, list[str]],
+    threshold: float = 0.82,
+) -> str | None:
+    if len(token) < 3 or token.isdigit() or token in vocab:
+        return None
+
+    t_len = len(token)
+    best_word = None
+    best_score = threshold
+
+    pkey = _phonetic_key(token)
+    if pkey and pkey in phonetic_map:
+        for cand in phonetic_map[pkey]:
+            if abs(len(cand) - t_len) <= 3:
+                score = difflib.SequenceMatcher(None, token, cand).ratio()
+                if score >= 0.72 and score > best_score - 0.08:
+                    best_score = max(best_score, score)
+                    best_word = cand
+        if best_word:
+            return best_word
+
+    for cand in vocab:
+        if abs(len(cand) - t_len) > 2:
+            continue
+        if cand[0] != token[0] and len(token) <= 4:
+            continue
+        score = difflib.SequenceMatcher(None, token, cand).ratio()
+        if score > best_score:
+            best_score = score
+            best_word = cand
+    return best_word
+
+
+def autocorrect_command(
+    raw_text: str,
+    extra_terms: list[str] | set[str] | None = None,
+    active_items: list[str] | None = None,
+) -> tuple[str, bool]:
+    """Purely algorithmic dynamic typo & split-word correction before command understanding."""
+    raw = str(raw_text or "").strip()
+    if not raw or raw.startswith("[Follow-up context"):
+        return raw, False
+
+    vocab = _build_dynamic_vocabulary()
+
+    if extra_terms:
+        for term in extra_terms:
+            for tok in normalize_command_text(term).split():
+                ct = _clean_vocab_token(tok)
+                if ct:
+                    vocab.add(ct)
+
+    if active_items:
+        for item in active_items:
+            item_s = str(item or "").strip()
+            if not item_s:
+                continue
+            item_clean = _clean_vocab_token(item_s)
+            if item_clean:
+                vocab.add(item_clean)
+            stem_clean = _clean_vocab_token(Path(item_s).stem)
+            if stem_clean:
+                vocab.add(stem_clean)
+
+    phonetic_map: dict[str, list[str]] = {}
+    for w in vocab:
+        pk = _phonetic_key(w)
+        if pk:
+            phonetic_map.setdefault(pk, []).append(w)
+
+    tokens = raw.split()
+    if not tokens or len(tokens) > 20:
+        return raw, False
+
+    merged_tokens = []
+    changed = False
+    i = 0
+    while i < len(tokens):
+        if i + 1 < len(tokens):
+            t1 = _clean_vocab_token(tokens[i])
+            t2 = _clean_vocab_token(tokens[i + 1])
+            joined = f"{t1}{t2}" if (t1 and t2) else ""
+            if joined and joined in vocab and t1 not in vocab and t2 not in vocab:
+                merged_tokens.append(joined)
+                changed = True
+                i += 2
+                continue
+        merged_tokens.append(tokens[i])
+        i += 1
+
+    out_tokens = []
+    for tok in merged_tokens:
+        if any(ch in tok for ch in ("/", "\\", ":", "@", "~")) or re.fullmatch(r"[0-9+\-*/().=^%]+", tok):
+            out_tokens.append(tok)
+            continue
+
+        lead_m = re.match(r"^([\"'`(\[]*)", tok)
+        trail_m = re.search(r"([\"'`.,!؟?،؛:\)\]]*)$", tok)
+        lead = lead_m.group(1) if lead_m else ""
+        trail = trail_m.group(1) if trail_m else ""
+        core = tok[len(lead): len(tok) - len(trail) if trail else len(tok)]
+
+        norm_core = _clean_vocab_token(core)
+        if not norm_core or norm_core in vocab or len(norm_core) < 3 or norm_core.isdigit():
+            out_tokens.append(tok)
+            continue
+
+        ext_match = re.fullmatch(r"(.+)(\.[A-Za-z0-9]{1,6})", core)
+        if ext_match:
+            stem_raw, ext_raw = ext_match.group(1), ext_match.group(2)
+            stem_norm = _clean_vocab_token(stem_raw)
+            if stem_norm and stem_norm not in vocab:
+                match_stem = _best_vocab_match(stem_norm, vocab, phonetic_map, threshold=0.80)
+                if match_stem and match_stem != stem_norm:
+                    out_tokens.append(f"{lead}{match_stem}{ext_raw}{trail}")
+                    changed = True
+                    continue
+
+        match = _best_vocab_match(norm_core, vocab, phonetic_map, threshold=0.82)
+        if match and match != norm_core:
+            out_tokens.append(f"{lead}{match}{trail}")
+            changed = True
+        else:
+            out_tokens.append(tok)
+
+    if not changed:
+        return raw, False
+    return " ".join(out_tokens), True
 
 
 class CommandCache:
-    """In-memory + JSON-backed command understanding cache across all domains."""
+    """In-memory JSON command cache with Exact, Parameterized Template ({slot}), and Fuzzy matching."""
 
-    def __init__(self, cache_path: str | Path | None = None):
-        if cache_path is None:
-            cache_path = Path.home() / ".config" / "voxy" / "command_cache.json"
-        self.cache_path = Path(cache_path)
-        self._lock = threading.RLock()
+    def __init__(self, cache_path: Path | None = None, max_entries: int = 500):
+        self.cache_path = Path(
+            cache_path or (Path.home() / ".local" / "share" / "voxy" / "command_cache.json")
+        )
+        self.max_entries = max(50, int(max_entries))
+        self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
-        self._vocab: set[str] = {
-            norm for norm in (
-                normalize_command_text(v)
-                for v in (
-                    _KNOWN_APPS_AND_SITES
-                    | _KNOWN_ACTION_VERBS
-                    | _KNOWN_FOLDER_WORDS
-                    | _KNOWN_SYSTEM_PHRASES
-                )
-            )
-            if norm and len(norm) >= 3
-        }
+        self._templates: list[dict] = []
         self._load()
 
-    @staticmethod
-    def has_context_dependency(raw_command: str) -> bool:
-        """Return True if *raw_command* relies on pronouns, deictic words, or follow-up markers."""
-        raw_str = str(raw_command or "").strip()
-        if not raw_str or raw_str.startswith("[Follow-up context"):
-            return True
-        norm = normalize_command_text(raw_str)
-        if not norm:
-            return False
-        tokens = set(norm.split())
-        return bool(tokens & _CONTEXT_DEPENDENT_TOKENS)
-
     def _load(self):
-        with self._lock:
+        try:
+            if self.cache_path.is_file():
+                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    valid = {}
+                    for k, v in data.items():
+                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("payload"), dict):
+                            valid[k] = v
+                    self._entries = valid
+                    self._rebuild_templates()
+        except Exception:
             self._entries = {}
-            try:
-                if self.cache_path.exists():
-                    raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        entries = raw.get("entries", raw)
-                        if isinstance(entries, dict):
-                            for k, v in entries.items():
-                                nk = normalize_command_text(k)
-                                if nk and isinstance(v, dict) and isinstance(v.get("payload"), dict):
-                                    self._entries[nk] = v
-            except Exception as err:
-                print(f"[CommandCache] Failed to load cache: {err}")
+            self._templates = []
 
-    def _save(self):
+    def _extract_template(self, key: str, payload: dict) -> dict | None:
+        if payload.get("actions"):
+            return None
+        for field in _TEMPLATE_SLOT_FIELDS:
+            val = payload.get(field)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            val_norm = normalize_command_text(val)
+            if not val_norm or val_norm == key or len(val_norm) < 2:
+                continue
+            pattern = r"(?<!\S)" + re.escape(val_norm) + r"(?!\S)"
+            if re.search(pattern, key):
+                tmpl_key = re.sub(pattern, "{slot}", key, count=1)
+                prefix, suffix = tmpl_key.split("{slot}", 1)
+                if not prefix.strip() and not suffix.strip():
+                    continue
+                regex_str = r"^" + re.escape(prefix) + r"(.+?)" + re.escape(suffix) + r"$"
+                return {
+                    "tmpl_key": tmpl_key,
+                    "regex": re.compile(regex_str),
+                    "slot_field": field,
+                    "payload": copy.deepcopy(payload),
+                }
+        return None
+
+    def _rebuild_templates(self):
+        seen = set()
+        tmpls = []
+        for k, entry in self._entries.items():
+            t = self._extract_template(k, entry["payload"])
+            if t and t["tmpl_key"] not in seen:
+                seen.add(t["tmpl_key"])
+                tmpls.append(t)
+        self._templates = tmpls
+
+    def _persist(self):
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.cache_path.with_suffix(".tmp")
-            payload = {"version": 1, "entries": self._entries}
             tmp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
+                json.dumps(self._entries, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.cache_path)
-        except Exception as err:
-            print(f"[CommandCache] Failed to save cache: {err}")
+        except OSError:
+            pass
 
-    def register_vocab(self, items):
-        """Register additional known app, site, or Home item names for auto-correction."""
-        if not items:
-            return
+    def get_cached_phrases(self) -> list[str]:
         with self._lock:
-            for item in items:
-                norm = normalize_command_text(str(item or ""))
-                if norm and len(norm) >= 3:
-                    self._vocab.add(norm)
+            return list(self._entries.keys())
 
-    def lookup(self, raw_command: str, extra_vocab=None) -> tuple[dict | None, str | None]:
-        """Return (cached_payload_copy, matched_key) on exact or high-confidence fuzzy hit."""
-        if self.has_context_dependency(raw_command):
-            return None, None
-        norm = normalize_command_text(raw_command)
-        if not norm:
-            return None, None
+    def _restore_original_slot_case(self, raw_command: str, slot_norm: str) -> str:
+        raw_clean = re.sub(r"[.!؟?,،؛:\"]+$", "", str(raw_command or "").strip()).strip()
+        slot_tokens = slot_norm.split()
+        raw_tokens = raw_clean.split()
+        if not slot_tokens or len(slot_tokens) > len(raw_tokens):
+            return slot_norm.rstrip(".")
+        for i in range(len(raw_tokens) - len(slot_tokens) + 1):
+            window = raw_tokens[i: i + len(slot_tokens)]
+            if normalize_command_text(" ".join(window)) == slot_norm:
+                return " ".join(window).strip(".,!؟?،؛:\"'").rstrip(".")
+        return slot_norm.rstrip(".")
+
+    def lookup(self, raw_command: str) -> dict | None:
+        """Sub-millisecond lookup: Exact -> Parameterized Template ({slot}) -> Safe Fuzzy (>= 0.93)."""
+        key = normalize_command_text(raw_command)
+        if not key:
+            return None
 
         with self._lock:
-            entry = self._entries.get(norm)
-            if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
-                return copy.deepcopy(entry["payload"]), norm
+            entry = self._entries.get(key)
+            if entry:
+                payload = copy.deepcopy(entry["payload"])
+                payload["_cache_hit"] = True
+                return payload
 
-            # Try normalized auto-corrected key before fuzzy scan
-            corrected, ambiguous = self.auto_correct(raw_command, extra_vocab=extra_vocab)
-            if not ambiguous:
-                corr_norm = normalize_command_text(corrected)
-                if corr_norm and corr_norm != norm:
-                    entry = self._entries.get(corr_norm)
-                    if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
-                        return copy.deepcopy(entry["payload"]), corr_norm
+            has_conjunction = bool(re.search(r"\b(?:and|then)\b|(?:^|\s)و(?=\S)", key))
 
-            # Near-spelling / near-phonetic match against cached phrases (must preserve numbers)
-            if len(norm) >= 4 and self._entries:
-                norm_digits = re.findall(r"\d+", norm)
-                best_key = None
-                best_score = 0.0
-                for key in self._entries:
-                    if abs(len(key) - len(norm)) > max(4, int(len(key) * 0.25)):
+            for tmpl in self._templates:
+                if has_conjunction:
+                    continue
+                m = tmpl["regex"].match(key)
+                if m:
+                    slot_norm = m.group(1).strip()
+                    if not slot_norm or len(slot_norm.split()) > 4:
                         continue
-                    if re.findall(r"\d+", key) != norm_digits:
+                    payload = copy.deepcopy(tmpl["payload"])
+                    slot_val = self._restore_original_slot_case(raw_command, slot_norm)
+                    payload[tmpl["slot_field"]] = slot_val
+                    if "english_phonetic" in payload:
+                        payload["english_phonetic"] = None
+                    payload["_cache_hit"] = True
+                    return payload
+
+            if not has_conjunction:
+                best_entry = None
+                best_ratio = 0.93
+                k_len = len(key)
+                k_words = len(key.split())
+                for ck, centry in self._entries.items():
+                    if abs(len(ck) - k_len) > 3 or len(ck.split()) != k_words:
                         continue
-                    score = difflib.SequenceMatcher(None, norm, key).ratio()
-                    if score > best_score:
-                        best_score = score
-                        best_key = key
-                if best_key and best_score >= 0.90:
-                    entry = self._entries[best_key]
-                    if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
-                        return copy.deepcopy(entry["payload"]), best_key
+                    ratio = difflib.SequenceMatcher(None, key, ck).ratio()
+                    if ratio >= best_ratio:
+                        best_ratio = ratio
+                        best_entry = centry
+                if best_entry is not None:
+                    payload = copy.deepcopy(best_entry["payload"])
+                    payload["_cache_hit"] = True
+                    return payload
 
-        return None, None
+            return None
 
-    def auto_correct(self, raw_command: str, extra_vocab=None) -> tuple[str, list[str]]:
-        """Fast auto-correction for near-spelling/near-phonetic typos against known commands, apps, sites, and active items.
+    def is_cache_eligible(
+        self,
+        raw_command: str,
+        structured_json: dict,
+        was_autocorrected: bool = False,
+        has_pending_state: bool = False,
+    ) -> bool:
+        if was_autocorrected or has_pending_state:
+            return False
+        if not isinstance(structured_json, dict):
+            return False
+        if structured_json.get("needs_clarification"):
+            return False
 
-        Returns (corrected_text, close_ambiguous_candidates).
-        """
         raw = str(raw_command or "").strip()
-        norm = normalize_command_text(raw)
-        if not norm or len(norm) > 80 or self.has_context_dependency(raw):
-            return raw, []
-        if extract_math_expression(raw) is not None:
-            return raw, []
-
-        with self._lock:
-            if extra_vocab:
-                vocab = set(self._vocab)
-                for item in extra_vocab:
-                    nv = normalize_command_text(str(item or ""))
-                    if nv and len(nv) >= 3:
-                        vocab.add(nv)
-            else:
-                vocab = self._vocab
-
-            # 1. O(1) exact vocab/cache hit
-            if norm in vocab or norm in self._entries:
-                return raw, []
-
-            norm_digits = re.findall(r"\d+", norm)
-            norm_len = len(norm)
-            max_diff = max(3, int(norm_len * 0.28))
-            best_phrase = None
-            best_score = 0.0
-            second_phrase = None
-            second_score = 0.0
-
-            # Only compare against phrases of similar length & identical numbers
-            for cand in vocab:
-                if abs(len(cand) - norm_len) > max_diff:
-                    continue
-                if re.findall(r"\d+", cand) != norm_digits:
-                    continue
-                score = difflib.SequenceMatcher(None, norm, cand).ratio()
-                if score > best_score:
-                    second_score, second_phrase = best_score, best_phrase
-                    best_score, best_phrase = score, cand
-                elif score > second_score:
-                    second_score, second_phrase = score, cand
-
-            if best_phrase and best_score >= 0.88:
-                if second_phrase and (best_score - second_score) < 0.03 and second_score >= 0.85:
-                    return raw, [best_phrase, second_phrase]
-                return best_phrase, []
-
-            # 2. Token-level auto-correction for typos (e.g., "open calcualtor" -> "open calculator")
-            tokens = norm.split()
-            if len(tokens) <= 7:
-                changed = False
-                new_tokens = []
-                for tok in tokens:
-                    tlen = len(tok)
-                    if tlen < 4 or tok in vocab or tok.isdigit():
-                        new_tokens.append(tok)
-                        continue
-                    tok_best = None
-                    tok_score = 0.0
-                    for v in vocab:
-                        if " " in v or abs(len(v) - tlen) > 2:
-                            continue
-                        # Keep script consistent at token level so Arabic folder names aren't overwritten
-                        if contains_arabic(tok) != contains_arabic(v):
-                            continue
-                        sc = difflib.SequenceMatcher(None, tok, v).ratio()
-                        if sc > tok_score:
-                            tok_score = sc
-                            tok_best = v
-                    if tok_best and tok_score >= 0.85:
-                        new_tokens.append(tok_best)
-                        changed = True
-                    else:
-                        new_tokens.append(tok)
-
-                if changed:
-                    return " ".join(new_tokens), []
-
-        # 3. Close ambiguous candidates (only return if very close pair exists)
-        ambiguous = []
-        if best_phrase and 0.72 <= best_score < 0.88 and second_phrase and second_score >= 0.70 and (best_score - second_score) < 0.04:
-            ambiguous.extend([best_phrase, second_phrase])
-
-        return raw, ambiguous
-
-    @staticmethod
-    def is_cache_eligible(raw_command: str, payload: dict) -> bool:
-        """Determine whether a successfully executed command should be persisted in JSON cache."""
-        if not raw_command or not isinstance(payload, dict):
+        if not raw or len(raw) > 160 or raw.startswith("[Follow-up context"):
             return False
-        raw_str = str(raw_command).strip()
-        if not raw_str or raw_str.startswith("[Follow-up context"):
-            return False
-        if payload.get("needs_clarification") or payload.get("needs_confirmation"):
+        if _CONTEXT_PRONOUN_RE.search(raw):
             return False
 
-        intent = payload.get("intent")
-        if intent in _NON_CACHEABLE_INTENTS:
-            return False
-
-        actions = payload.get("actions") or []
+        actions = structured_json.get("actions") or []
         if actions:
             for act in actions:
                 if not isinstance(act, dict):
                     return False
-                if act.get("intent") in _NON_CACHEABLE_INTENTS:
-                    return False
-                if float(act.get("confidence") or 0.0) < 0.65:
+                if str(act.get("intent") or "").lower() in _UNCACHEABLE_INTENTS:
                     return False
         else:
-            if float(payload.get("confidence") or 0.0) < 0.65:
+            intent = str(structured_json.get("intent") or "").lower()
+            if intent in _UNCACHEABLE_INTENTS:
                 return False
-
-        # Never cache free-form long text or content edits
-        if intent in ("type_text", "type_into_element"):
-            txt = str(payload.get("text") or "")
-            if len(txt) > 40:
-                return False
-        if intent == "edit_text_file" and payload.get("content"):
-            return False
-
-        # Never cache context-dependent pronouns or immediate corrections
-        norm = normalize_command_text(raw_str)
-        if not norm or len(norm) > 120:
-            return False
-        tokens = set(norm.split())
-        if tokens & _CONTEXT_DEPENDENT_TOKENS:
-            return False
 
         return True
 
-    def store(self, raw_command: str, payload: dict) -> bool:
-        """Persist a cache-eligible command payload to memory and disk. Returns True if stored."""
-        if not self.is_cache_eligible(raw_command, payload):
-            return False
-        norm = normalize_command_text(raw_command)
-        if not norm:
+    def store(self, raw_command: str, structured_json: dict) -> bool:
+        """Store a verified, cache-eligible command payload and persist only on change."""
+        key = normalize_command_text(raw_command)
+        if not key or not isinstance(structured_json, dict):
             return False
 
-        clean_payload = copy.deepcopy(payload)
-        clean_payload.pop("spoken_feedback", None)
+        clean_payload = {
+            k: v
+            for k, v in structured_json.items()
+            if not str(k).startswith("_")
+        }
 
         with self._lock:
-            if norm in self._entries and self._entries[norm].get("payload") == clean_payload:
+            existing = self._entries.get(key)
+            if existing and existing.get("payload") == clean_payload:
                 return False
-            self._entries[norm] = {
-                "raw": str(raw_command).strip(),
-                "payload": clean_payload,
-            }
-            self._vocab.add(norm)
-            self._save()
-            return True
 
-    def invalidate(self, raw_command: str) -> bool:
-        """Remove an entry from memory and disk if it caused an error or user correction."""
-        norm = normalize_command_text(raw_command)
-        if not norm:
-            return False
-        with self._lock:
-            if norm in self._entries:
-                del self._entries[norm]
-                self._save()
-                return True
-        return False
+            self._entries[key] = {
+                "raw": str(raw_command).strip(),
+                "payload": copy.deepcopy(clean_payload),
+            }
+
+            while len(self._entries) > self.max_entries:
+                oldest_key = next(iter(self._entries))
+                del self._entries[oldest_key]
+
+            self._rebuild_templates()
+            self._persist()
+            return True
