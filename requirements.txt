@@ -1,0 +1,25 @@
+# Core AI & Audio
+groq>=0.9.0
+numpy>=1.24.0
+sounddevice>=0.4.6
+scipy>=1.10.0
+openwakeword>=0.6.0
+python-dotenv>=1.0.0
+
+# Business Mode & Excel Export
+openpyxl>=3.1.0
+
+# OCR & Screen Control
+pytesseract>=0.3.10
+Pillow>=10.0.0
+mss>=9.0.1
+
+# PDF Annotation
+pymupdf>=1.23.0
+
+# Arabic RTL Display
+arabic-reshaper>=3.0.0
+python-bidi>=0.4.2
+
+# GUI
+customtkinter>=5.2.0
