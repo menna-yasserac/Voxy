@@ -1,0 +1,11 @@
+# Optional udev rule for Voxy / ydotool on Ubuntu Wayland (VMware):
+# Ensures ydotoold's virtual uinput device is tagged as a mouse (ID_INPUT_MOUSE=1)
+# and /dev/uinput is accessible to users in the 'input' group without running Voxy as root.
+#
+# Install (optional, requires sudo):
+#   sudo cp "system integration/99-ydotool-mouse.rules" /etc/udev/rules.d/
+#   sudo usermod -aG input "$USER"
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+KERNEL=="uinput", GROUP="input", MODE="0660"
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="*ydotool*", ENV{ID_INPUT_MOUSE}="1", ENV{ID_INPUT_KEY}="1"
